@@ -174,9 +174,7 @@ priv fn normalize(ctx: compute.Context, ops: Kernels, x: compute.Buffer, scale: 
 priv fn project_add(ctx: compute.Context, ops: Kernels, x: compute.Buffer, weights: compute.Buffer,
     skip: compute.Buffer, out: compute.Buffer) needs { compute.Drivers } fails { compute.Error } {
     if ops.batch is .Some(batch) {
-        matmul(ctx, batch, x, weights, batch.projected)?
-        return compute.dispatch(ctx, batch.add, grid((4 * BATCH).to_u32(), 256), [
-            .Device(skip), .Device(batch.projected), .Device(out)])?
+        return matrix_product(ctx, batch, x, weights, out, .Some(skip))?
     }
     match ops.backend {
         .Metal { project_add, .. } => {

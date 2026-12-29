@@ -4,12 +4,18 @@ namespace qwen
 // produces one 32 x 32 tile per SIMD group, with no padding or masked rows.
 priv const BATCH: u64 = 32
 
+// Split narrow projections along their inner dimension. Four equally
+// sized partitions each start on an 8-element matrix tile boundary.
+priv const SPLITS: u64 = 4
+priv const SPLIT_ROWS: u64 = 3 * WIDTH
+
 priv struct Batch {
     priv gather: compute.Kernel
     priv matmul: compute.Kernel
+    priv reduce: compute.Kernel
     priv add: compute.Kernel
     priv swiglu: compute.Kernel
-    priv projected: compute.Buffer
+    priv partials: compute.Buffer
     priv gate: compute.Buffer
     priv up: compute.Buffer
 }
@@ -19,9 +25,10 @@ priv fn batch_kernels(mut ctx: compute.Context) -> Batch needs { compute.Drivers
     Batch {
         gather: compute.kernel(ctx, module, c"gather")?,
         matmul: compute.kernel(ctx, module, c"matmul")?,
-        add: compute.kernel(ctx, module, c"add")?,
+        reduce: compute.kernel(ctx, module, c"reduce_parts")?,
+        add: compute.kernel(ctx, module, c"reduce_add")?,
         swiglu: compute.kernel(ctx, module, c"swiglu")?,
-        projected: compute.allocate(mut ctx, BATCH * STRIDE)?,
+        partials: compute.allocate(mut ctx, SPLITS * BATCH * SPLIT_ROWS * 4)?,
         gate: compute.allocate(mut ctx, BATCH * 3 * STRIDE)?,
         up: compute.allocate(mut ctx, BATCH * 3 * STRIDE)?
     }
@@ -29,12 +36,34 @@ priv fn batch_kernels(mut ctx: compute.Context) -> Batch needs { compute.Drivers
 
 priv fn matmul(ctx: compute.Context, batch: Batch, x: compute.Buffer, weights: compute.Buffer, out: compute.Buffer)
     needs { compute.Drivers } fails { compute.Error } {
+    matrix_product(ctx, batch, x, weights, out, .None)?
+}
+
+priv fn matrix_product(ctx: compute.Context, batch: Batch, x: compute.Buffer, weights: compute.Buffer,
+    out: compute.Buffer, skip: Option<compute.Buffer>) needs { compute.Drivers } fails { compute.Error } {
     let width = compute.size(x) / (BATCH * 4)
     let rows = compute.size(out) / (BATCH * 4)
     if compute.size(x) % (BATCH * 8 * 4) != 0 || compute.size(out) % (BATCH * 32 * 4) != 0 ||
         compute.size(weights) != rows * width * 2 { fail .Bounds }
-    compute.dispatch(ctx, batch.matmul, grid((rows / 32).to_u32(), 32), [
-        .Device(x), .Device(weights), .Device(out), .U32(width.to_u32()), .U32(rows.to_u32())])?
+
+    // The 151,936-row vocabulary projection already exposes enough tiles.
+    let split = rows <= SPLIT_ROWS && width % (8 * SPLITS) == 0
+    if skip is .Some(buffer) && (!split || compute.size(buffer) != compute.size(out)) { fail .Bounds }
+    let parts: u32 = if split { SPLITS.to_u32() } else { 1 }
+    let shape = compute.Launch { grid_x: (rows / 32).to_u32(), grid_y: parts, block_x: 32 }
+    let dst = if split { batch.partials } else { out }
+    compute.dispatch(ctx, batch.matmul, shape, [
+        .Device(x), .Device(weights), .Device(dst), .U32(width.to_u32()), .U32(rows.to_u32())])?
+    if !split { return }
+
+    // Each thread sums four adjacent floats across all partitions.
+    let reduce = grid((BATCH * rows / (4 * 128)).to_u32(), 128)
+    match skip {
+        .Some(buffer) => compute.dispatch(ctx, batch.add, reduce, [
+            .Device(batch.partials), .Device(out), .U32(parts), .Device(buffer)])?,
+        .None => compute.dispatch(ctx, batch.reduce, reduce, [
+            .Device(batch.partials), .Device(out), .U32(parts)])?,
+    }
 }
 
 priv fn batch_msl() -> str {
@@ -51,13 +80,17 @@ priv fn batch_msl() -> str {
     // X[32, width] * W[rows, width]^T. Transpose while loading the
     // submatrices so both decoders can use the same row-major f16 weights.
     kernel void matmul(device const float *x, device const half *weights, device float *out,
-                       constant uint &width, constant uint &rows, uint tile [[threadgroup_position_in_grid]]) {
-        uint col = tile * 32;
+                       constant uint &width, constant uint &rows, uint2 tile [[threadgroup_position_in_grid]],
+                       uint2 grid [[threadgroups_per_grid]]) {
+        uint col = tile.x * 32;
+        uint length = width / grid.y;
+        uint start = tile.y * length;
+        out += tile.y * 32 * rows;
         simdgroup_float8x8 acc[4][4];
         for (uint i = 0; i < 4; ++i)
             for (uint j = 0; j < 4; ++j)
                 acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        for (uint k = 0; k < width; k += 8) {
+        for (uint k = start; k < start + length; k += 8) {
             simdgroup_float8x8 a[4];
             simdgroup_half8x8 b[4];
             for (uint i = 0; i < 4; ++i)
@@ -73,9 +106,21 @@ priv fn batch_msl() -> str {
                 simdgroup_store(acc[i][j], out + i * 8 * rows + col + j * 8, rows);
     }
 
-    kernel void add(device const float *skip, device const float *x, device float *out,
-                    uint i [[thread_position_in_grid]]) {
-        out[i] = skip[i] + x[i];
+    inline float4 sum_parts(device const float4 *partial, uint parts, uint i, uint stride) {
+        float4 result = partial[i];
+        for (uint p = 1; p < parts; ++p) result += partial[p * stride + i];
+        return result;
+    }
+
+    kernel void reduce_parts(device const float4 *partial, device float4 *out, constant uint &parts,
+                             uint i [[thread_position_in_grid]], uint stride [[threads_per_grid]]) {
+        out[i] = sum_parts(partial, parts, i, stride);
+    }
+
+    kernel void reduce_add(device const float4 *partial, device float4 *out, constant uint &parts,
+                           device const float4 *skip, uint i [[thread_position_in_grid]],
+                           uint stride [[threads_per_grid]]) {
+        out[i] = skip[i] + sum_parts(partial, parts, i, stride);
     }
 
     kernel void swiglu(device const float *gate, device const float *up, device float *out,
