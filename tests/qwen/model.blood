@@ -6,6 +6,15 @@ priv const LAYERS: u64 = 28
 priv const CAPACITY: u64 = 64
 priv const STRIDE: u64 = WIDTH * 4
 
+// Both argmax passes use full 32-lane groups. The first grid fits in VOCAB.
+priv const PARTIALS: u32 = 512
+
+@derive(Copy)
+priv enum BackendOps {
+    Metal { qkv: compute.Kernel, gated: compute.Kernel, partial: compute.Kernel, candidates: compute.Buffer },
+    Cuda { swiglu: compute.Kernel, gate: compute.Buffer, up: compute.Buffer }
+}
+
 priv struct Kernels {
     priv embedding: compute.Kernel
     priv gemv: compute.Kernel
@@ -13,25 +22,39 @@ priv struct Kernels {
     priv rope: compute.Kernel
     priv attention: compute.Kernel
     priv residual: compute.Kernel
-    priv swiglu: compute.Kernel
+    priv backend: BackendOps
     priv argmax: compute.Kernel
 }
 
-priv fn kernels(ctx: compute.Context) -> Kernels needs { compute.Drivers } fails { compute.Error } {
+priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } fails { compute.Error } {
     let module = if std.os.target() is .MacOs {
         compute.load_msl(ctx, decode_msl())?
     } else {
         let code = incantation.ptx.decode_ptx()
         compute.load_ptx(ctx, code.view_of())?
     }
+    let backend: BackendOps = if std.os.target() is .MacOs {
+        .Metal {
+            qkv: compute.kernel(ctx, module, c"qkv")?,
+            gated: compute.kernel(ctx, module, c"gated")?,
+            partial: compute.kernel(ctx, module, c"partial_argmax")?,
+            candidates: compute.allocate(mut ctx, PARTIALS.to_u64() * 4)?
+        }
+    } else {
+        .Cuda {
+            swiglu: compute.kernel(ctx, module, c"swiglu")?,
+            gate: compute.allocate(mut ctx, 3 * STRIDE)?,
+            up: compute.allocate(mut ctx, 3 * STRIDE)?
+        }
+    }
     Kernels {
+        backend,
         embedding: compute.kernel(ctx, module, c"embedding")?,
         gemv: compute.kernel(ctx, module, c"gemv")?,
         rms: compute.kernel(ctx, module, c"rmsnorm")?,
         rope: compute.kernel(ctx, module, c"rope")?,
         attention: compute.kernel(ctx, module, c"cached_attention")?,
         residual: compute.kernel(ctx, module, c"residual")?,
-        swiglu: compute.kernel(ctx, module, c"swiglu")?,
         argmax: compute.kernel(ctx, module, c"argmax")?
     }
 }
@@ -65,8 +88,6 @@ priv struct Model {
     priv query: compute.Buffer
     priv attention: compute.Buffer
     priv projected: compute.Buffer
-    priv gate: compute.Buffer
-    priv up: compute.Buffer
     priv logits: compute.Buffer
     priv token: compute.Buffer
 }
@@ -105,7 +126,7 @@ priv fn load(mut ctx: compute.Context, host: [u8]) -> Model needs { compute.Driv
     let angles = take(weights, mut offset, CAPACITY * 512)?
     if offset != host.len() { fail .Bounds }
     Model {
-        ops: kernels(ctx)?, embeddings, layers, norm, angles,
+        ops: kernels(mut ctx)?, embeddings, layers, norm, angles,
         hidden: compute.allocate(mut ctx, STRIDE)?,
         post: compute.allocate(mut ctx, STRIDE)?,
         activated: compute.allocate(mut ctx, 3 * STRIDE)?,
@@ -113,8 +134,6 @@ priv fn load(mut ctx: compute.Context, host: [u8]) -> Model needs { compute.Driv
         query: compute.allocate(mut ctx, 2 * STRIDE)?,
         attention: compute.allocate(mut ctx, 2 * STRIDE)?,
         projected: compute.allocate(mut ctx, STRIDE)?,
-        gate: compute.allocate(mut ctx, 3 * STRIDE)?,
-        up: compute.allocate(mut ctx, 3 * STRIDE)?,
         logits: compute.allocate(mut ctx, VOCAB * 4)?,
         token: compute.allocate(mut ctx, 4)?
     }
@@ -155,9 +174,16 @@ priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { co
         let key = compute.slice(layer.keys, pos * STRIDE, STRIDE)?
         let value = compute.slice(layer.values, pos * STRIDE, STRIDE)?
         normalize(ctx, m.ops, m.hidden, layer.input_norm, m.normalized)?
-        project(ctx, m.ops, m.normalized, layer.query, m.query)?
-        project(ctx, m.ops, m.normalized, layer.key, key)?
-        project(ctx, m.ops, m.normalized, layer.value, value)?
+        match m.ops.backend {
+            .Metal { qkv, .. } => compute.dispatch(ctx, qkv, grid(WIDTH.to_u32(), 128), [
+                .Device(m.normalized), .Device(layer.query), .Device(layer.key), .Device(layer.value),
+                .Device(m.query), .Device(key), .Device(value)])?,
+            .Cuda { .. } => {
+                project(ctx, m.ops, m.normalized, layer.query, m.query)?
+                project(ctx, m.ops, m.normalized, layer.key, key)?
+                project(ctx, m.ops, m.normalized, layer.value, value)?
+            },
+        }
         // Reuse scratch space so no shader receives aliasing input/output arguments.
         normalize(ctx, m.ops, m.query, layer.q_norm, m.attention)?
         normalize(ctx, m.ops, key, layer.k_norm, m.projected)?
@@ -170,10 +196,30 @@ priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { co
         project(ctx, m.ops, m.attention, layer.output, m.projected)?
         residual(ctx, m, m.hidden, m.post)?
         normalize(ctx, m.ops, m.post, layer.post_norm, m.normalized)?
-        project(ctx, m.ops, m.normalized, layer.gate, m.gate)?
-        project(ctx, m.ops, m.normalized, layer.up, m.up)?
-        compute.dispatch(ctx, m.ops.swiglu, grid(12, 256), [.Device(m.gate), .Device(m.up), .Device(m.activated)])?
+        match m.ops.backend {
+            .Metal { gated, .. } => compute.dispatch(ctx, gated, grid((3 * WIDTH / 4).to_u32(), 128), [
+                .Device(m.normalized), .Device(layer.gate), .Device(layer.up), .Device(m.activated)])?,
+            .Cuda { swiglu, gate, up } => {
+                project(ctx, m.ops, m.normalized, layer.gate, gate)?
+                project(ctx, m.ops, m.normalized, layer.up, up)?
+                compute.dispatch(ctx, swiglu, grid(12, 256), [.Device(gate), .Device(up), .Device(m.activated)])?
+            },
+        }
         project(ctx, m.ops, m.activated, layer.down, m.projected)?
         residual(ctx, m, m.post, m.hidden)?
+    }
+}
+
+priv fn select_token(ctx: compute.Context, ops: Kernels, logits: compute.Buffer, token: compute.Buffer)
+    needs { compute.Drivers } fails { compute.Error } {
+    match ops.backend {
+        .Metal { partial, candidates, .. } => {
+            compute.dispatch(ctx, partial, grid(PARTIALS, 32), [
+                .Device(logits), .Device(candidates), .U32(VOCAB.to_u32())])?
+            compute.dispatch(ctx, ops.argmax, grid(1, 32), [
+                .Device(logits), .Device(token), .Device(candidates), .U32(PARTIALS)])?
+        },
+        .Cuda { .. } => compute.dispatch(ctx, ops.argmax, grid(1, 32), [
+            .Device(logits), .Device(token), .U32(VOCAB.to_u32())])?,
     }
 }

@@ -65,48 +65,77 @@ pub fn launch(ctx: Context, entry: Kernel, shape: Launch, args: [u8]) needs { Dr
 priv fn submit(ctx: Context, entry: Kernel, shape: Launch, args: [u8], stream: u64) needs { Driver } fails { Error } {
     if ctx.owner != entry.owner { fail .WrongContext }
     validate(shape)?
-    if args.len() > 32764 { fail .BadLaunch }
+    if args.len() > MAX_BYTES { fail .BadLaunch }
     let fp = resolve(ctx, ctx.api.launch_kernel)?
-    if args.is_empty() {
-        // CU_LAUNCH_PARAM_END alone describes a parameterless entry.
-        check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-            shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, [0]))?
-        return
-    }
-    // CUDA's extra list points to both a size_t and a packed argument buffer.
-    // Their storage only needs to survive the call to cuLaunchKernel.
-    let base = Driver.host(8 + args.len())
-    if base == 0 { fail .HostAllocation }
-    defer Driver.release(base)
-    let _ = Driver.size(base, [args.len()], 8)
-    let _ = Driver.copy(base + 8, args, args.len())
-    let extra: Vec<u64> = [1, base + 8, 2, base, 0]
     check(Driver.launch(fp, entry.handle, shape.grid_x, shape.grid_y, shape.grid_z,
-        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, 0, extra))?
+        shape.block_x, shape.block_y, shape.block_z, shape.shared_bytes, stream, args))?
 }
 
 @derive(Copy)
 pub enum Arg { Device(Buffer), U64(u64), U32(u32), F32(f32) }
 
-/// Pack scalar PTX parameters with natural alignment, checking device handles.
-pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
-    let data = std.bytes.Bytes.new()
-    for arg in args {
-        if (arg is .Device(_) || arg is .U64(_)) && data.len() % 8 != 0 {
-            data.push_u32_le(0)
+priv const MAX_BYTES: u64 = 32764
+
+// PTX parameters have 4- or 8-byte natural alignment. Pack directly into
+// the caller's storage so even mapped arguments need no intermediate vector.
+priv fn encode<T>(ctx: Context, args: [T], mut dst: [u8], convert: T -> Arg fails E)
+    -> u64 fails { Error, E } {
+    let at: u64 = 0
+    for item in args {
+        let arg = convert(item)?
+        let wide = arg is .Device(_) || arg is .U64(_)
+        if wide && at % 8 != 0 {
+            if at + 4 > dst.len() { fail .BadLaunch }
+            std.bytes.store_u32_le_slice(mut dst, at, 0)
+            at += 4
         }
+        let width: u64 = if wide { 8 } else { 4 }
+        if at + width > dst.len() { fail .BadLaunch }
         match arg {
-            .Device(buffer) => data.push_u64_le(address(ctx, buffer)?),
-            .U64(word) => data.push_u64_le(word),
-            .U32(word) => data.push_u32_le(word),
-            .F32(value) => data.push_u32_le(value.to_bits()),
+            .Device(buffer) => std.bytes.store_u64_le_slice(mut dst, at, address(ctx, buffer)?),
+            .U64(word) => std.bytes.store_u64_le_slice(mut dst, at, word),
+            .U32(word) => std.bytes.store_u32_le_slice(mut dst, at, word),
+            .F32(value) => std.bytes.store_u32_le_slice(mut dst, at, value.to_bits()),
         }
-        if data.len() > 32764 { fail .BadLaunch }
+        at += width
     }
-    data
+    at
+}
+
+/// Return an owned copy for callers that need to retain packed arguments.
+pub fn pack(ctx: Context, args: [Arg]) -> std.bytes.Bytes fails { Error } {
+    if args.len() > MAX_BYTES / 4 { fail .BadLaunch }
+    let capacity = std.num.min(args.len() * 8, MAX_BYTES)
+    let bytes = std.bytes.Bytes.zeroed(capacity)
+    let dst = bytes.slice_mut(0, capacity)
+    let count = encode(ctx, args, mut dst) { arg => arg }?
+    bytes.truncate(count)
+    bytes
+}
+
+// Reserve the maximum stack frame only for unusually large signatures.
+@inline(never)
+priv fn submit_large<T>(ctx: Context, entry: Kernel, shape: Launch, args: [T], stream: u64,
+    convert: T -> Arg fails E) needs { Driver } fails { Error, E } {
+    let bytes: [u8; 32764] = [0; 32764]
+    let count = encode(ctx, args, mut bytes, convert)?
+    submit(ctx, entry, shape, bytes[..count], stream)?
+}
+
+priv fn submit_typed<T>(ctx: Context, entry: Kernel, shape: Launch, args: [T], stream: u64,
+    convert: T -> Arg fails E) needs { Driver } fails { Error, E } {
+    if args.len() > 32 { return submit_large(ctx, entry, shape, args, stream, convert)? }
+    let bytes: [u8; 256] = [0; 256]
+    let count = encode(ctx, args, mut bytes, convert)?
+    submit(ctx, entry, shape, bytes[..count], stream)?
+}
+
+/// Translate each argument while packing it for the default stream.
+pub fn dispatch_mapped<T>(ctx: Context, entry: Kernel, shape: Launch, args: [T],
+    convert: T -> Arg fails E) needs { Driver } fails { Error, E } {
+    submit_typed(ctx, entry, shape, args, 0, convert)?
 }
 
 pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
-    let data = pack(ctx, args)?
-    launch(ctx, entry, shape, data.view_of())?
+    submit_typed(ctx, entry, shape, args, 0) { arg => arg }?
 }

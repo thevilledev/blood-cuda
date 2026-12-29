@@ -1,7 +1,7 @@
 namespace qwen
 
 // The fixed decoder uses one 32-thread SIMD group per reduction on Apple
-// silicon. Keep the same argument order and launch shapes as decode_ptx().
+// silicon. Fused projections use 1024 inputs and four rows per threadgroup.
 priv fn decode_msl() -> str {
     """
     #include <metal_stdlib>
@@ -20,6 +20,35 @@ priv fn decode_msl() -> str {
             sum = fma(x[k], float(weights[row * width + k]), sum);
         sum = simd_sum(sum);
         if (lane == 0) out[row] = sum;
+    }
+
+    // One dispatch covers 2048 query rows, 1024 key rows and 1024 value rows.
+    kernel void qkv(device const float *x, device const half *qw, device const half *kw,
+                    device const half *vw, device float *q, device float *k, device float *v,
+                    uint i [[thread_position_in_grid]]) {
+        uint row = i / 32, lane = i % 32;
+        device const half *w = row < 2048 ? qw : row < 3072 ? kw : vw;
+        device float *out = row < 2048 ? q : row < 3072 ? k : v;
+        uint r = row < 2048 ? row : row % 1024;
+        float sum = 0;
+        for (uint j = lane; j < 1024; j += 32)
+            sum = fma(x[j], float(w[r * 1024 + j]), sum);
+        sum = simd_sum(sum);
+        if (lane == 0) out[r] = sum;
+    }
+
+    // Consume both dot products directly, without writing intermediate vectors.
+    kernel void gated(device const float *x, device const half *gate, device const half *up,
+                      device float *out, uint i [[thread_position_in_grid]]) {
+        uint row = i / 32, lane = i % 32;
+        float a = 0, b = 0;
+        for (uint j = lane; j < 1024; j += 32) {
+            a = fma(x[j], float(gate[row * 1024 + j]), a);
+            b = fma(x[j], float(up[row * 1024 + j]), b);
+        }
+        a = simd_sum(a);
+        b = simd_sum(b);
+        if (lane == 0) out[row] = a / (1.0f + exp(-a)) * b;
     }
 
     kernel void rmsnorm(device const float *x, device const float *scale, device float *out,
@@ -70,24 +99,41 @@ priv fn decode_msl() -> str {
         out[i] = a[i] + b[i];
     }
 
-    kernel void swiglu(device const float *gate, device const float *up, device float *out,
-                       uint i [[thread_position_in_grid]]) {
-        out[i] = gate[i] / (1.0f + exp(-gate[i])) * up[i];
+    // One candidate per group. Every lane starts at a valid vocabulary index.
+    kernel void partial_argmax(device const float *logits, device uint *out, constant uint &count,
+                               uint i [[thread_position_in_grid]], uint stride [[threads_per_grid]],
+                               uint group [[threadgroup_position_in_grid]]) {
+        uint best = i;
+        float peak = logits[i];
+        for (uint j = i + stride; j < count; j += stride) {
+            if (logits[j] > peak) {
+                peak = logits[j];
+                best = j;
+            }
+        }
+        float highest = simd_max(peak);
+        uint first = simd_min(peak == highest ? best : count);
+        // Never feed the sentinel to the next pass, even for an all-NaN group.
+        if (i % 32 == 0) out[group] = first < count ? first : best;
     }
 
-    kernel void argmax(device const float *logits, device uint *out, constant uint &count,
+    // Strided groups can visit equal maxima out of order. Break ties by
+    // original token ID both within each lane and across the SIMD group.
+    kernel void argmax(device const float *logits, device uint *out,
+                       device const uint *partials, constant uint &count,
                        uint lane [[thread_index_in_threadgroup]]) {
-        float peak = -FLT_MAX;
-        uint best = lane;
-        for (uint i = lane; i < count; i += 32) {
-            if (logits[i] > peak) {
+        uint best = partials[lane];
+        float peak = logits[best];
+        for (uint j = lane + 32; j < count; j += 32) {
+            uint i = partials[j];
+            if (logits[i] > peak || (logits[i] == peak && i < best)) {
                 peak = logits[i];
                 best = i;
             }
         }
         float highest = simd_max(peak);
-        uint first = simd_min(peak == highest ? best : count);
-        if (lane == 0) out[0] = first;
+        uint first = simd_min(peak == highest ? best : 0xffffffffu);
+        if (lane == 0) out[0] = first == 0xffffffffu ? best : first;
     }
     """
 }

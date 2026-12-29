@@ -1,0 +1,11 @@
+Package {
+    name: "dispatch_tests"
+    src: "."
+    entry: "dispatch_tests.main"
+    ffi: Ffi {}
+    caps: []
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "compute", caps: [], allow_ffi: true }
+    ]
+}

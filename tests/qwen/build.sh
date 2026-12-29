@@ -10,5 +10,5 @@ Workspace {
 }
 BLOOD
 mkdir -p target
-(cd "$dir" && blood check && blood lint && blood build qwen.main -o decode)
+(cd "$dir" && blood check && blood lint && blood test qwen && blood build qwen.main -o decode)
 cp "$dir/decode" target/decode

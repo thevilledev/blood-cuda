@@ -37,41 +37,50 @@ pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs 
     }
 }
 
+@derive(Copy)
+priv struct BackendMismatch {}
+
+priv fn cuda_arg(arg: Arg) -> cuda.Arg fails { BackendMismatch } {
+    match arg {
+        .Device(.Cuda(b)) => .Device(b),
+        .Device(.Metal(_)) => fail BackendMismatch {},
+        .U64(n) => .U64(n),
+        .U32(n) => .U32(n),
+        .F32(n) => .F32(n),
+    }
+}
+
+priv fn metal_arg(arg: Arg) -> metal.Arg fails { BackendMismatch } {
+    match arg {
+        .Device(.Metal(b)) => .Device(b),
+        .Device(.Cuda(_)) => fail BackendMismatch {},
+        .U64(n) => .U64(n),
+        .U32(n) => .U32(n),
+        .F32(n) => .F32(n),
+    }
+}
+
 pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Drivers } fails { Error } {
     match (ctx, entry) {
         (.Cuda(c), .Cuda(k)) => {
-            let native: Vec<cuda.Arg> = Vec.with_capacity(args.len())
-            for arg in args {
-                native.push(match arg {
-                    .Device(.Cuda(b)) => .Device(b),
-                    .Device(.Metal(_)) => fail .WrongBackend,
-                    .U64(n) => .U64(n),
-                    .U32(n) => .U32(n),
-                    .F32(n) => .F32(n),
-                })
-            }
             let launch = cuda.Launch {
                 grid_x: shape.grid_x, grid_y: shape.grid_y, grid_z: shape.grid_z,
                 block_x: shape.block_x, block_y: shape.block_y, block_z: shape.block_z
             }
-            cuda.dispatch(c, k, launch, native) catch { e => fail .Cuda(e) }
+            cuda.dispatch_mapped(c, k, launch, args, cuda_arg) catch {
+                BackendMismatch {} => fail .WrongBackend,
+                e => fail .Cuda(e),
+            }
         },
         (.Metal(m), .Metal(k)) => {
-            let native: Vec<metal.Arg> = Vec.with_capacity(args.len())
-            for arg in args {
-                native.push(match arg {
-                    .Device(.Metal(b)) => .Device(b),
-                    .Device(.Cuda(_)) => fail .WrongBackend,
-                    .U64(n) => .U64(n),
-                    .U32(n) => .U32(n),
-                    .F32(n) => .F32(n),
-                })
-            }
             let launch = metal.Launch {
                 grid_x: shape.grid_x, grid_y: shape.grid_y, grid_z: shape.grid_z,
                 block_x: shape.block_x, block_y: shape.block_y, block_z: shape.block_z
             }
-            metal.dispatch(m, k, launch, native) catch { e => fail .Metal(e) }
+            metal.dispatch_mapped(m, k, launch, args, metal_arg) catch {
+                BackendMismatch {} => fail .WrongBackend,
+                e => fail .Metal(e),
+            }
         },
         _ => fail .WrongBackend,
     }

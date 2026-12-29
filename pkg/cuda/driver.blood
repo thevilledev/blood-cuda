@@ -5,10 +5,7 @@ pub extern service Driver {
     priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
     priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
     priv fn close(lib: u64) -> i32 = "dlclose";
-    priv fn host(bytes: u64) -> u64 = "malloc";
-    priv fn release(ptr: u64) = "free";
     priv fn copy(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
-    priv fn size(dst: u64, @ptr src: [u64], bytes: u64) -> u64 = "memcpy";
     priv fn read_host(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy";
     priv fn clear_host(dst: u64, value: i32, bytes: u64) -> u64 = "memset";
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
@@ -38,8 +35,8 @@ pub extern service Driver {
     @indirect priv fn load(fp: u64, mut module: u64, @ptr code: [u8]) -> i32;
     @indirect priv fn lookup(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32;
     @indirect priv fn global_data(fp: u64, mut ptr: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32;
-    @indirect priv fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
-        bx: u32, by: u32, bz: u32, shared_bytes: u32, stream: u64, args: u64, @ptr extra: [u64]) -> i32;
+    priv fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32, shared_bytes: u32, stream: u64, args: [u8]) -> i32 = "bg_cuda_launch";
 }
 
 @derive(Copy, Eq)
