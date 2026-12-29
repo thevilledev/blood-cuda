@@ -67,8 +67,10 @@ pub fn main() fails { metal.Error } {
 
 Argument i maps to `[[buffer(i)]]`, starting at zero. Pass `.Device(buffer)`
 for a shared buffer or view. Use `.U32`, `.U64` or `.F32` for inline constants.
-Reflection checks the number of slots, buffer alignment, minimum element
-size and scalar width. Only buffer arguments are supported. Match the MSL
+Each pipeline caches the slot count, alignment, minimum element size
+and access mode from Metal reflection. Dispatch checks every supplied
+argument against those requirements, including the width of inline
+scalars. Only buffer arguments are supported. Match the MSL
 types yourself and keep shader indexing inside the intended ranges. Metal
 binds a slice by offset and the GPU can address the rest of the allocation.
 Run only trusted shaders.
@@ -77,3 +79,20 @@ Catch `.NoDevice` when the system has no accessible Metal device.
 `.Compile`, `.Pipeline` and `.Command` carry diagnostic text.
 `.BadArgument` and `.BadLaunch` report invalid bindings and dimensions.
 For additional diagnostics run `MTL_DEBUG_LAYER=1 sh tests/metal.sh`.
+
+## Measure dispatch overhead
+
+On a Mac with a Metal device, run the benchmark with API validation
+disabled.
+
+```sh
+sh tests/metal.sh
+./target/metal-tests --bench
+```
+
+The benchmark reuses one pipeline with four buffers and a changing
+inline scalar. It discards the first trial and prints ten measurements.
+Each trial encodes 2,048 dispatches, waits for completion once and checks
+the final output. The first number measures CPU encoding per dispatch.
+The second divides the total wall time through completion by 2,048.
+It includes submission and GPU execution.

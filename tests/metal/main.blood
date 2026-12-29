@@ -57,7 +57,12 @@ priv fn check_projection(mut ctx: metal.Context, entry: metal.Kernel, dims: proj
     std.sys.Stdio.eprintln("Passed rows=$rows inputs=$inputs outputs=$outputs with and without bias")
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { metal.Error, projection_cases.Mismatch, Failure } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { metal.Error, projection_cases.Mismatch, Failure } {
+    let args = std.os.args()
+    if args.len() > 1 || (args.len() == 1 && args[0] != "--bench") {
+        std.sys.Stdio.eprintln("Usage: metal-tests [--bench]")
+        return 1
+    }
     provide { std.Unsafe } {
         provide { metal.Driver } {
             let ctx = metal.open() catch {
@@ -68,6 +73,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { metal.Error, projection_case
                 _ => ?,
             }
             defer { let _ = metal.close(move ctx) }
+            if args.len() == 1 {
+                time_dispatch(mut ctx)?
+                return 0
+            }
             check_buffers(mut ctx)?
             check_dispatch(mut ctx)?
             let entry = project(ctx)?

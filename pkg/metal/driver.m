@@ -6,6 +6,7 @@
 @interface BGMetalContext : NSObject {
 @public
     id<MTLCommandQueue> queue;
+    MTLSize threadLimits;
     id<MTLCommandBuffer> batch;
     id<MTLComputeCommandEncoder> encoder;
     NSMutableArray *resources;
@@ -15,10 +16,20 @@
 @implementation BGMetalContext
 @end
 
+// Metal reflection is immutable for a pipeline. Copy the buffer requirements
+// once so validation on subsequent dispatches only reads plain values.
+enum { BGMetalMaxSlots = 31 };
+typedef struct {
+    NSUInteger bytes, alignment;
+    bool readOnly;
+} BGMetalSlot;
+
 @interface BGMetalKernel : NSObject {
 @public
     id<MTLComputePipelineState> pipeline;
-    MTLComputePipelineReflection *reflection;
+    NSUInteger threadLimit;
+    NSUInteger slotCount;
+    BGMetalSlot slots[BGMetalMaxSlots];
 }
 @end
 @implementation BGMetalKernel
@@ -39,6 +50,7 @@ void *bg_metal_open(void) {
         BGMetalContext *ctx = [BGMetalContext new];
         ctx->queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
         if (!ctx->queue) return NULL;
+        ctx->threadLimits = ctx->queue.device.maxThreadsPerThreadgroup;
         ctx->resources = [NSMutableArray new];
         return (__bridge_retained void *)ctx;
     }
@@ -91,6 +103,26 @@ void *bg_metal_load(BGMetalContext *ctx, const uint8_t *bytes, size_t length) {
     }
 }
 
+// Keep unsupported layouts as dispatch errors, including sparse indices
+// and texture bindings. Reflection may enumerate slots out of index order.
+static NSUInteger cacheBindings(BGMetalKernel *kernel, NSArray<id<MTLBinding>> *bindings) {
+    NSUInteger count = bindings.count;
+    if (count > BGMetalMaxSlots) return NSNotFound;
+    uint32_t seen = 0;
+    for (id<MTLBinding> slot in bindings) {
+        if (slot.type != MTLBindingTypeBuffer || slot.index >= count) return NSNotFound;
+        NSUInteger index = slot.index;
+        uint32_t bit = 1u << index;
+        if (seen & bit) return NSNotFound;
+        seen |= bit;
+        id<MTLBufferBinding> binding = (id<MTLBufferBinding>)slot;
+        kernel->slots[index] = (BGMetalSlot){
+            binding.bufferDataSize, binding.bufferAlignment, binding.access == MTLBindingAccessReadOnly
+        };
+    }
+    return count;
+}
+
 void *bg_metal_kernel(BGMetalContext *ctx, id<MTLLibrary> library, const char *name) {
     @autoreleasepool {
         NSString *entry = [NSString stringWithUTF8String:name];
@@ -108,7 +140,8 @@ void *bg_metal_kernel(BGMetalContext *ctx, id<MTLLibrary> library, const char *n
             ctx->message = error.localizedDescription;
             return NULL;
         }
-        kernel->reflection = info;
+        kernel->threadLimit = kernel->pipeline.maxTotalThreadsPerThreadgroup;
+        kernel->slotCount = cacheBindings(kernel, info.bindings);
         [ctx->resources addObject:kernel];
         return (__bridge void *)kernel;
     }
@@ -117,16 +150,14 @@ void *bg_metal_kernel(BGMetalContext *ctx, id<MTLLibrary> library, const char *n
 // Only consecutive buffer slots and small inline constants are supported.
 // Reflection describes one element, not the full ranges indexed by a shader.
 static bool validBindings(BGMetalKernel *kernel, const BGMetalBinding *args, size_t count) {
-    NSArray<id<MTLBinding>> *slots = kernel->reflection.bindings;
-    if (slots.count != count) return false;
-    for (id<MTLBinding> slot in slots) {
-        if (slot.type != MTLBindingTypeBuffer || slot.index >= count) return false;
-        id<MTLBufferBinding> binding = (id<MTLBufferBinding>)slot;
-        const BGMetalBinding *arg = &args[slot.index];
+    if (count != kernel->slotCount || count > BGMetalMaxSlots) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const BGMetalSlot *slot = &kernel->slots[i];
+        const BGMetalBinding *arg = &args[i];
         if (arg->buffer) {
-            if (arg->bytes < binding.bufferDataSize) return false;
-            if (binding.bufferAlignment && arg->value % binding.bufferAlignment) return false;
-        } else if (binding.access != MTLBindingAccessReadOnly || arg->bytes != binding.bufferDataSize) {
+            if (arg->bytes < slot->bytes) return false;
+            if (slot->alignment && arg->value % slot->alignment) return false;
+        } else if (!slot->readOnly || arg->bytes != slot->bytes) {
             return false;
         }
     }
@@ -136,10 +167,10 @@ static bool validBindings(BGMetalKernel *kernel, const BGMetalBinding *args, siz
 int32_t bg_metal_dispatch(BGMetalContext *ctx, BGMetalKernel *kernel, const BGMetalLaunch *s,
                           const BGMetalBinding *args, size_t count) {
     @autoreleasepool {
-        MTLSize limit = ctx->queue.device.maxThreadsPerThreadgroup;
+        MTLSize limit = ctx->threadLimits;
         if (!s->gx || !s->gy || !s->gz || !s->bx || !s->by || !s->bz ||
             s->bx > limit.width || s->by > limit.height || s->bz > limit.depth ||
-            (size_t)s->bx * s->by * s->bz > kernel->pipeline.maxTotalThreadsPerThreadgroup ||
+            (size_t)s->bx * s->by * s->bz > kernel->threadLimit ||
             s->gx > UINT32_MAX / s->bx || s->gy > UINT32_MAX / s->by || s->gz > UINT32_MAX / s->bz)
             return 1;
         if (!validBindings(kernel, args, count)) return 2;

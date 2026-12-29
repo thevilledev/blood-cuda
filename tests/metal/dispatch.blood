@@ -1,0 +1,40 @@
+namespace metal_tests
+
+// Separate host encoding from submission and the wait for GPU completion.
+// Each command changes an inline argument, and the final store is checked.
+priv fn time_dispatch(mut ctx: metal.Context) needs { metal.Driver, std.sys.Stdio } fails { metal.Error, Failure } {
+    let module = metal.load(ctx, """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void sum(device const uint *a, device const uint *b, device const uint *c,
+                        device uint *out, constant uint &bias, uint i [[thread_position_in_grid]]) {
+            out[i] = a[i] + b[i] + c[i] + bias;
+        }
+        """)?
+    let entry = metal.kernel(ctx, module, c"sum")?
+    let a = metal.allocate(mut ctx, 128)?
+    let b = metal.allocate(mut ctx, 128)?
+    let c = metal.allocate(mut ctx, 128)?
+    let out = metal.allocate(mut ctx, 128)?
+    for buffer in [a, b, c] { metal.zero(ctx, buffer)? }
+    let shape = metal.Launch { grid_x: 1, block_x: 32 }
+    for trial: u64 in 0..11 {
+        let start = std.perf.now_ns()
+        for i: u32 in 0..2048 {
+            metal.dispatch(ctx, entry, shape, [.Device(a), .Device(b), .Device(c), .Device(out), .U32(i)])?
+        }
+        let encoded = std.perf.now_ns()
+        metal.sync(ctx)?
+        let end = std.perf.now_ns()
+        let result: [u8; 128] = [0; 128]
+        metal.download(ctx, out, 0, mut result)?
+        for i: u64 in 0..32 {
+            if std.bytes.load_u32_le(result, i * 4) != 2047 { fail .Transfer }
+        }
+        if trial > 0 {
+            let host = (encoded - start) / 2048
+            let total = (end - start) / 2048
+            std.sys.Stdio.eprintln("Per dispatch, encode $host ns, through completion $total ns")
+        }
+    }
+}
