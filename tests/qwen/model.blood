@@ -22,6 +22,8 @@ priv enum BackendOps {
 }
 
 priv struct Kernels {
+    priv count: u64
+    priv batch: Option<Batch>
     priv embedding: compute.Kernel
     priv gemv: compute.Kernel
     priv rms: compute.Kernel
@@ -30,8 +32,10 @@ priv struct Kernels {
     priv argmax: compute.Kernel
 }
 
-priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } fails { compute.Error } {
+priv fn kernels(mut ctx: compute.Context, count: u64) -> Kernels needs { compute.Drivers } fails { compute.Error } {
     let is_metal = std.os.target() is .MacOs
+    if count != 1 && count != BATCH { fail .Bounds }
+    if count == BATCH && !is_metal { fail .WrongBackend }
     let module = if is_metal {
         compute.load_msl(ctx, decode_msl())?
     } else {
@@ -45,7 +49,7 @@ priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } f
             project_add: compute.kernel(ctx, module, c"project_add")?,
             gated: compute.kernel(ctx, module, c"gated")?,
             partial: compute.kernel(ctx, module, c"partial_argmax")?,
-            candidates: compute.allocate(mut ctx, PARTIALS.to_u64() * 4)?
+            candidates: compute.allocate(mut ctx, count * PARTIALS.to_u64() * 4)?
         }
     } else {
         .Cuda {
@@ -58,7 +62,8 @@ priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } f
         }
     }
     Kernels {
-        backend,
+        backend, count,
+        batch: if count == BATCH { .Some(batch_kernels(mut ctx)?) } else { .None },
         embedding: compute.kernel(ctx, module, c"embedding")?,
         gemv: compute.kernel(ctx, module, c"gemv")?,
         rms: compute.kernel(ctx, module, c"rmsnorm")?,
@@ -105,7 +110,8 @@ priv fn take(data: compute.Buffer, mut offset: u64, bytes: u64) -> compute.Buffe
     part
 }
 
-priv fn load(mut ctx: compute.Context, host: [u8]) -> Model needs { compute.Drivers } fails { compute.Error } {
+priv fn load(mut ctx: compute.Context, host: [u8], count: u64) -> Model needs { compute.Drivers } fails { compute.Error } {
+    let ops = kernels(mut ctx, count)?
     let weights = compute.allocate(mut ctx, host.len())?
     compute.upload(ctx, weights, 0, host)?
     let offset: u64 = 0
@@ -125,23 +131,23 @@ priv fn load(mut ctx: compute.Context, host: [u8]) -> Model needs { compute.Driv
             gate: take(weights, mut offset, 3 * matrix)?,
             up: take(weights, mut offset, 3 * matrix)?,
             down: take(weights, mut offset, 3 * matrix)?,
-            keys: compute.allocate(mut ctx, CAPACITY * STRIDE)?,
-            values: compute.allocate(mut ctx, CAPACITY * STRIDE)?
+            keys: compute.allocate(mut ctx, CAPACITY * count * STRIDE)?,
+            values: compute.allocate(mut ctx, CAPACITY * count * STRIDE)?
         })
     }
     let norm = take(weights, mut offset, STRIDE)?
     let angles = take(weights, mut offset, CAPACITY * 512)?
     if offset != host.len() { fail .Bounds }
     Model {
-        ops: kernels(mut ctx)?, embeddings, layers, norm, angles,
-        hidden: compute.allocate(mut ctx, STRIDE)?,
-        post: compute.allocate(mut ctx, STRIDE)?,
-        activated: compute.allocate(mut ctx, 3 * STRIDE)?,
-        normalized: compute.allocate(mut ctx, STRIDE)?,
-        query: compute.allocate(mut ctx, 2 * STRIDE)?,
-        attention: compute.allocate(mut ctx, 2 * STRIDE)?,
-        logits: compute.allocate(mut ctx, VOCAB * 4)?,
-        token: compute.allocate(mut ctx, 4)?
+        ops, embeddings, layers, norm, angles,
+        hidden: compute.allocate(mut ctx, count * STRIDE)?,
+        post: compute.allocate(mut ctx, count * STRIDE)?,
+        activated: compute.allocate(mut ctx, count * 3 * STRIDE)?,
+        normalized: compute.allocate(mut ctx, count * STRIDE)?,
+        query: compute.allocate(mut ctx, count * 2 * STRIDE)?,
+        attention: compute.allocate(mut ctx, count * 2 * STRIDE)?,
+        logits: compute.allocate(mut ctx, count * VOCAB * 4)?,
+        token: compute.allocate(mut ctx, count * 4)?
     }
 }
 
@@ -151,6 +157,7 @@ priv fn grid(blocks: u32, threads: u32) -> compute.Launch {
 
 priv fn project(ctx: compute.Context, ops: Kernels, x: compute.Buffer, weights: compute.Buffer, y: compute.Buffer)
     needs { compute.Drivers } fails { compute.Error } {
+    if ops.batch is .Some(batch) { return matmul(ctx, batch, x, weights, y)? }
     // Four 32-thread reductions per block, each computing one output row.
     let rows = (compute.size(y) / 4).to_u32()
     let width = (compute.size(x) / 4).to_u32()
@@ -166,6 +173,11 @@ priv fn normalize(ctx: compute.Context, ops: Kernels, x: compute.Buffer, scale: 
 
 priv fn project_add(ctx: compute.Context, ops: Kernels, x: compute.Buffer, weights: compute.Buffer,
     skip: compute.Buffer, out: compute.Buffer) needs { compute.Drivers } fails { compute.Error } {
+    if ops.batch is .Some(batch) {
+        matmul(ctx, batch, x, weights, batch.projected)?
+        return compute.dispatch(ctx, batch.add, grid((4 * BATCH).to_u32(), 256), [
+            .Device(skip), .Device(batch.projected), .Device(out)])?
+    }
     match ops.backend {
         .Metal { project_add, .. } => {
             let width = (compute.size(x) / 4).to_u32()
@@ -179,23 +191,41 @@ priv fn project_add(ctx: compute.Context, ops: Kernels, x: compute.Buffer, weigh
     }
 }
 
-priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { compute.Drivers } fails { compute.Error } {
-    if token >= VOCAB || pos >= CAPACITY { fail .Bounds }
-    let row = compute.slice(m.embeddings, token * WIDTH * 2, WIDTH * 2)?
+priv fn forward(ctx: compute.Context, m: Model, ids: [u8], pos: u64) needs { compute.Drivers } fails { compute.Error } {
+    let count = m.ops.count
+    if ids.len() != count * 4 || pos >= CAPACITY { fail .Bounds }
     let angles = compute.slice(m.angles, pos * 512, 512)?
-
-    compute.dispatch(ctx, m.ops.embedding, grid(4, 256), [.Device(row), .Device(m.hidden)])?
+    // Position-major cache. Each sequence keeps its own 1024-element row.
+    let stride = count * STRIDE
+    for i: u64 in 0..count {
+        if std.bytes.load_u32_le(ids, i * 4).to_u64() >= VOCAB { fail .Bounds }
+    }
+    if m.ops.batch is .Some(batch) {
+        compute.upload(ctx, m.token, 0, ids)?
+        compute.dispatch(ctx, batch.gather, grid((4 * BATCH).to_u32(), 256), [
+            .Device(m.embeddings), .Device(m.token), .Device(m.hidden)])?
+    } else {
+        let token = std.bytes.load_u32_le(ids, 0).to_u64()
+        let row = compute.slice(m.embeddings, token * WIDTH * 2, WIDTH * 2)?
+        compute.dispatch(ctx, m.ops.embedding, grid(4, 256), [.Device(row), .Device(m.hidden)])?
+    }
     for index: u64 in 0..LAYERS {
         let .Some(layer) = m.layers.get_view(index) else { fail .Bounds }
-        let key = compute.slice(layer.keys, pos * STRIDE, STRIDE)?
-        let value = compute.slice(layer.values, pos * STRIDE, STRIDE)?
+        let key = compute.slice(layer.keys, pos * stride, stride)?
+        let value = compute.slice(layer.values, pos * stride, stride)?
         normalize(ctx, m.ops, m.hidden, layer.input_norm, m.normalized)?
         match m.ops.backend {
             .Metal { qkv, normalize_rope, .. } => {
-                compute.dispatch(ctx, qkv, grid(WIDTH.to_u32(), 128), [
-                    .Device(m.normalized), .Device(layer.query), .Device(layer.key), .Device(layer.value),
-                    .Device(m.query), .Device(key), .Device(value)])?
-                compute.dispatch(ctx, normalize_rope, grid(24, 32), [
+                if m.ops.batch is .Some(batch) {
+                    matmul(ctx, batch, m.normalized, layer.query, m.query)?
+                    matmul(ctx, batch, m.normalized, layer.key, key)?
+                    matmul(ctx, batch, m.normalized, layer.value, value)?
+                } else {
+                    compute.dispatch(ctx, qkv, grid(WIDTH.to_u32(), 128), [
+                        .Device(m.normalized), .Device(layer.query), .Device(layer.key), .Device(layer.value),
+                        .Device(m.query), .Device(key), .Device(value)])?
+                }
+                compute.dispatch(ctx, normalize_rope, grid((24 * count).to_u32(), 32), [
                     .Device(m.query), .Device(key), .Device(layer.q_norm), .Device(layer.k_norm), .Device(angles)])?
             },
             .Cuda { rope, projected, .. } => {
@@ -208,15 +238,24 @@ priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { co
                 compute.dispatch(ctx, rope, grid(8, 64), [.Device(projected), .Device(angles), .Device(key)])?
             },
         }
-        compute.dispatch(ctx, m.ops.attention, grid(16, 32), [
+        compute.dispatch(ctx, m.ops.attention, grid((16 * count).to_u32(), 32), [
             .Device(m.query), .Device(layer.keys), .Device(layer.values), .Device(m.attention),
-            .U32((pos + 1).to_u32()), .U32(2), .U32(STRIDE.to_u32())
+            .U32((pos + 1).to_u32()), .U32(2), .U32(stride.to_u32())
         ])?
         project_add(ctx, m.ops, m.attention, layer.output, m.hidden, m.post)?
         normalize(ctx, m.ops, m.post, layer.post_norm, m.normalized)?
         match m.ops.backend {
-            .Metal { gated, .. } => compute.dispatch(ctx, gated, grid((3 * WIDTH / 4).to_u32(), 128), [
-                .Device(m.normalized), .Device(layer.gate), .Device(layer.up), .Device(m.activated)])?,
+            .Metal { gated, .. } => {
+                if m.ops.batch is .Some(batch) {
+                    matmul(ctx, batch, m.normalized, layer.gate, batch.gate)?
+                    matmul(ctx, batch, m.normalized, layer.up, batch.up)?
+                    compute.dispatch(ctx, batch.swiglu, grid((12 * BATCH).to_u32(), 256), [
+                        .Device(batch.gate), .Device(batch.up), .Device(m.activated)])?
+                } else {
+                    compute.dispatch(ctx, gated, grid((3 * WIDTH / 4).to_u32(), 128), [
+                        .Device(m.normalized), .Device(layer.gate), .Device(layer.up), .Device(m.activated)])?
+                }
+            },
             .Cuda { swiglu, gate, up } => {
                 project(ctx, m.ops, m.normalized, layer.gate, gate)?
                 project(ctx, m.ops, m.normalized, layer.up, up)?
@@ -231,10 +270,12 @@ priv fn select_token(ctx: compute.Context, ops: Kernels, logits: compute.Buffer,
     needs { compute.Drivers } fails { compute.Error } {
     match ops.backend {
         .Metal { partial, candidates, .. } => {
-            compute.dispatch(ctx, partial, grid(PARTIALS, 32), [
+            let first = compute.Launch { grid_x: PARTIALS, grid_y: ops.count.to_u32(), block_x: 32 }
+            let last = compute.Launch { grid_x: 1, grid_y: ops.count.to_u32(), block_x: 32 }
+            compute.dispatch(ctx, partial, first, [
                 .Device(logits), .Device(candidates), .U32(VOCAB.to_u32())])?
-            compute.dispatch(ctx, ops.argmax, grid(1, 32), [
-                .Device(logits), .Device(token), .Device(candidates), .U32(PARTIALS)])?
+            compute.dispatch(ctx, ops.argmax, last, [
+                .Device(logits), .Device(token), .Device(candidates), .U32(PARTIALS), .U32(VOCAB.to_u32())])?
         },
         .Cuda { .. } => compute.dispatch(ctx, ops.argmax, grid(1, 32), [
             .Device(logits), .Device(token), .U32(VOCAB.to_u32())])?,

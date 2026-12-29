@@ -98,6 +98,52 @@ priv fn check_projections(mut ctx: compute.Context, ops: Kernels) needs { comput
     check_outputs(ctx, out, 1.4621172, 0.5378828)?
 }
 
+// Pick a different input column per sequence and exercise two output tiles.
+priv fn check_tiles(mut ctx: compute.Context, batch: Batch) needs { compute.Drivers } fails { compute.Error } {
+    let inputs: Vec<u8> = Vec.filled(BATCH * 32 * 4, 0)
+    let matrix: Vec<u8> = Vec.filled(64 * 32 * 2, 0)
+    for i: u64 in 0..BATCH {
+        inputs.put_u32_le((i * 32 + i) * 4, 0x3f800000)
+        for j: u64 in 0..64 {
+            let bits: u16 = if i == j % 32 { 0x3c00 } else { 0 }
+            matrix.put_u16_le((j * 32 + i) * 2, if j < 32 { bits } else { bits | 0x8000 })
+        }
+    }
+    let x = compute.allocate(mut ctx, inputs.len())?
+    let w = compute.allocate(mut ctx, matrix.len())?
+    let out = compute.allocate(mut ctx, BATCH * 64 * 4)?
+    compute.upload(ctx, x, 0, inputs)?
+    compute.upload(ctx, w, 0, matrix)?
+    matmul(ctx, batch, x, w, out)?
+    let result: Vec<u8> = Vec.filled(compute.size(out), 0)
+    let dst = result.view_of_mut()
+    compute.download(ctx, out, 0, mut dst)?
+    for i: u64 in 0..BATCH {
+        for j: u64 in 0..64 {
+            let expected: f32 = if i != j % 32 { 0.0 } else if j < 32 { 1.0 } else { -1.0 }
+            assert f32.from_bits(std.bytes.load_u32_le(result, (i * 64 + j) * 4)) == expected
+        }
+    }
+}
+
+// Vary both the winning token and its SIMD group across sequences.
+priv fn check_batch_selection(mut ctx: compute.Context, ops: Kernels) needs { compute.Drivers } fails { compute.Error } {
+    let scores: Vec<u8> = Vec.filled(BATCH * VOCAB * 4, 0)
+    for i: u64 in 0..BATCH {
+        scores.put_u32_le((i * VOCAB + VOCAB - 1 - i * 33) * 4, 0x3f800000)
+    }
+    let logits = compute.allocate(mut ctx, scores.len())?
+    let tokens = compute.allocate(mut ctx, BATCH * 4)?
+    compute.upload(ctx, logits, 0, scores)?
+    select_token(ctx, ops, logits, tokens)?
+    let ids: Vec<u8> = Vec.filled(BATCH * 4, 0)
+    let dst = ids.view_of_mut()
+    compute.download(ctx, tokens, 0, mut dst)?
+    for i: u64 in 0..BATCH {
+        assert std.bytes.load_u32_le(ids, i * 4).to_u64() == VOCAB - 1 - i * 33
+    }
+}
+
 test "Metal Qwen projections and first-maximum selection" {
     assert PARTIALS >= 32 && PARTIALS.to_u64() * 32 <= VOCAB
     provide { std.Unsafe } {
@@ -110,9 +156,13 @@ test "Metal Qwen projections and first-maximum selection" {
                 _ => ?,
             }
             defer { let _ = compute.close(move ctx) }
-            let ops = kernels(mut ctx)?
+            let ops = kernels(mut ctx, 1)?
             check_selection(mut ctx, ops)?
             check_projections(mut ctx, ops)?
+            let many = kernels(mut ctx, BATCH)?
+            let .Some(batch) = many.batch else { fail compute.Error.WrongBackend }
+            check_tiles(mut ctx, batch)?
+            check_batch_selection(mut ctx, many)?
         }
     }
 }

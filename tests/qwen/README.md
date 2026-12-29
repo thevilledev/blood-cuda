@@ -13,7 +13,7 @@ Scales, activations, rotary tables and cache entries use f32. Each layer writes
 keys and values directly into its current cache row. The GPU chooses the
 next token with argmax.
 
-Metal reads four elements per lane and accumulates in f32. It combines
+Single-stream Metal reads four elements per lane and accumulates in f32. It combines
 the query, key and value projections, then normalizes and rotates all
 24 query and key heads in one dispatch. The gate and up projections
 feed SwiGLU directly. The attention output and down projections each
@@ -63,7 +63,42 @@ The last command checks every logit within 0.001 absolute error, exact greedy
 IDs from the validation logits and every timed token sequence. Reuse the
 fixture by repeating the final two commands.
 
-## Apple M1 Pro results
+## Batched throughput on Metal
+
+Pass `--batch` to decode 32 independent sequences with the same prompt
+length. This mode uses 32 × 32 SIMD-group matrix tiles to reuse the
+same f16 weights across requests. Activations and accumulators stay in
+f32. Each sequence has separate KV cache rows, logits, reduction
+candidates and token IDs. The default remains a single sequence on
+Metal or CUDA.
+
+From `target` after the setup above, run the following commands. Allow
+about 1.2 GiB more disk space for the batch reference and validation
+logits. The final command runs the same prompts one at a time for a
+throughput comparison.
+
+```sh
+ref/bin/python ../tests/qwen/reference.py --batch qwen
+./decode --batch
+ref/bin/python ../tests/qwen/reference.py --batch
+ref/bin/python -B ../tests/qwen/sequential.py ./decode
+```
+
+The fixture contains 32 different five-token prompts. Files prefixed
+with `batch-` use position-major order, with all 32 sequences contiguous
+at each step. The decoder downloads one token per sequence at each
+step. Timed decode covers the final 31 steps, or 992 tokens. Sequential
+throughput uses the sum of decode times across all prompts. Both modes
+exclude model loading, compilation, tokenization and prompt processing
+from decode throughput.
+
+On an M1 Pro, three warm runs gave **903.22 tokens/s aggregate** versus
+**109.28 tokens/s sequentially** for the same prompts. Each sequence in
+the batch ran at 28.23 tokens/s with a median 156.69 ms to first token.
+All 1,024 greedy IDs matched CPU Transformers. The maximum absolute
+error across 155,582,464 logits was 0.000123.
+
+## Apple M1 Pro single-stream results
 
 Vector loads and fused rotation and residual operations improved median
 single-stream decoding by **16.2%** and decreased time to first token
