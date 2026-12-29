@@ -35,6 +35,11 @@ with `defer { let _ = compute.close(move ctx) }`.
 4. Call `compute.sync(ctx)?` before reading the result or releasing buffers
    so execution errors reach the caller. Use `compute.download` to read bytes.
 
+For a supplied argument slice, a successful dispatch packs the arguments
+on the stack without allocating on the Blood heap. This covers the shared
+and native APIs. It excludes allocations inside the platform driver and
+the owned byte buffer returned by `cuda.pack`.
+
 Mixing backends returns `compute.Error.WrongBackend`. Backend failures retain
 their native error inside `.Cuda` or `.Metal`. Device selection and fallback
 belong to the application. For native operations, borrow the underlying

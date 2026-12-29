@@ -27,8 +27,7 @@ pub fn wait_on(ctx: Context, queue: Stream, marker: Event) needs { Driver } fail
 
 pub fn dispatch_on(ctx: Context, queue: Stream, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
     if queue.owner != ctx.owner { fail .WrongContext }
-    let data = pack(ctx, args)?
-    submit(ctx, entry, shape, data.view_of(), queue.handle)?
+    submit_typed(ctx, entry, shape, args, queue.handle) { arg => arg }?
 }
 
 /// A staging allocation belongs to one stream for its entire lifetime.

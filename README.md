@@ -21,7 +21,7 @@ and Clang 16+. On macOS, install Xcode Command Line Tools. Set `BLOOD_CC` if
 you need to choose a newer Clang.
 
 ```sh
-git clone https://github.com/thevilledev/blood-cuda.git blood-gpu
+git clone https://github.com/thevilledev/blood-gpu.git
 cd blood-gpu
 blood check && blood lint && blood test
 blood build compute_parity.main -o compute-parity
@@ -52,7 +52,8 @@ sh tests/cpu.sh
 
 The script uses a temporary C test driver on Linux or macOS. It runs the
 native CUDA example twice, deliberately failing synchronization the second
-time, then checks the shared API.
+time, then checks the shared API. It also checks PTX parameter layout,
+stream selection and heap allocation counts at dispatch.
 
 ```text
 CUDA results match CPU

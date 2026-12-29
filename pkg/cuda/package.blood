@@ -3,6 +3,7 @@ Package {
     src: "."
     caps: []
     ffi: Ffi {
-        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "malloc", "free", "memcpy", "memset"]
+        common: Link { c_sources: ["launch.c"] }
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect", "bg_cuda_launch", "memcpy", "memset"]
     }
 }

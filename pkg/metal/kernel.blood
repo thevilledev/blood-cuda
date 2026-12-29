@@ -53,14 +53,20 @@ priv fn bind(ctx: Context, arg: Arg) -> Binding fails { Error } {
     }
 }
 
-/// Encode one dispatch. Argument i maps to [[buffer(i)]] in the shader.
-pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+/// Translate each argument directly into one of Metal's 31 buffer slots.
+pub fn dispatch_mapped<T>(ctx: Context, entry: Kernel, shape: Launch, args: [T],
+    convert: T -> Arg fails E) needs { Driver } fails { Error, E } {
     if entry.owner != ctx.owner { fail .WrongContext }
     if args.len() > 31 { fail .BadArgument }
-    let bindings: Vec<Binding> = Vec.with_capacity(args.len())
-    for arg in args { bindings.push(bind(ctx, arg)?) }
-    let status = Driver.dispatch(ctx.handle, entry.handle, shape, bindings)
+    let bindings: [Binding; 31] = [Binding { value: 0, bytes: 0 }; 31]
+    for i: u64 in 0..args.len() { bindings[i] = bind(ctx, convert(args[i])?)? }
+    let status = Driver.dispatch(ctx.handle, entry.handle, shape, bindings[..args.len()])
     if status == 1 { fail .BadLaunch }
     if status == 2 { fail .BadArgument }
     if status != 0 { fail .Command(message(ctx)) }
+}
+
+/// Encode one dispatch. Argument i maps to [[buffer(i)]] in the shader.
+pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    dispatch_mapped(ctx, entry, shape, args) { arg => arg }?
 }

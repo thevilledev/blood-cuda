@@ -1,0 +1,43 @@
+namespace dispatch_tests
+
+// The CPU driver double checks the parameter bytes and stream for each call.
+priv fn check_native(ctx: cuda.Context) needs { cuda.Driver } fails { cuda.Error } {
+    let module = cuda.load(ctx, std.bytes.of_str(".entry layout\0"))?
+    let entry = cuda.kernel(ctx, module, c"layout")?
+    let shape = cuda.Launch { grid_x: 1, block_x: 4 }
+    let queue = cuda.stream(ctx)?
+    let mixed: [cuda.Arg; 3] = [.U32(7), .U64(1u64 << 40), .F32(-1.5)]
+    let packed = cuda.pack(ctx, mixed)?
+    let limit: Vec<cuda.Arg> = Vec.filled(8191, .U32(17))
+
+    let before = std.perf.heap_allocs()
+    cuda.launch(ctx, entry, shape, packed.view_of())?
+    cuda.dispatch(ctx, entry, shape, mixed)?
+    cuda.dispatch_on(ctx, queue, entry, shape, mixed)?
+    cuda.dispatch(ctx, entry, shape, limit)?
+    assert std.perf.heap_allocs() == before
+
+    limit.push(.U32(17))
+    assert (try cuda.dispatch(ctx, entry, shape, limit)) is .Err(.BadLaunch)
+    let wide: Vec<cuda.Arg> = Vec.filled(4096, .U64(0))
+    assert (try cuda.dispatch(ctx, entry, shape, wide)) is .Err(.BadLaunch)
+    assert (try cuda.pack(ctx, wide)) is .Err(.BadLaunch)
+}
+
+pub fn main() fails { compute.Error, cuda.Error } {
+    provide { std.Unsafe } {
+        provide { compute.Drivers } {
+            let ctx = compute.open(.Cuda(0))?
+            defer { let _ = compute.close(move ctx) }
+            let buffer = compute.allocate(mut ctx, 16)?
+            check_native(compute.cuda_context(ctx)?)?
+            let module = compute.load_ptx(ctx, std.bytes.of_str(".entry layout\0"))?
+            let entry = compute.kernel(ctx, module, c"layout")?
+            let shape = compute.Launch { grid_x: 1, block_x: 4 }
+            let before = std.perf.heap_allocs()
+            compute.dispatch(ctx, entry, shape, [.U32(7), .Device(buffer), .F32(-1.5)])?
+            assert std.perf.heap_allocs() == before
+            compute.free(mut ctx, buffer)?
+        }
+    }
+}

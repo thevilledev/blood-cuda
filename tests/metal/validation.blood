@@ -56,7 +56,9 @@ priv fn check_dispatch(mut ctx: metal.Context) needs { metal.Driver } fails { me
     let misaligned: Vec<metal.Arg> = [.Device(metal.slice(buffer, 1, 4)?), .U64(1)]
     if !((try metal.dispatch(ctx, entry, shape, misaligned)) is .Err(.BadArgument)) { fail .Binding }
 
+    let before = std.perf.heap_allocs()
     metal.dispatch(ctx, entry, shape, args)?
+    assert std.perf.heap_allocs() == before
     let bytes: Vec<u8> = Vec.filled(12, 0)
     let dst = bytes.view_of_mut()
     metal.download(ctx, buffer, 0, mut dst)?

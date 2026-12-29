@@ -80,4 +80,4 @@ an example that maps errors to process exit codes.
 | --- | --- | --- |
 | [atbender/blood-kernels](https://github.com/atbender/blood-kernels/blob/main/cuda/package.blood) | Links CUDA on Linux, generates PTX and [checks typed arguments](https://github.com/atbender/blood-kernels/blob/main/cuda/launch.blood) using driver parameter metadata. | Runtime loading, caller-packed argument bytes and whole u64 module globals. |
 | [Blood gpu](https://github.com/anomalyco/blood/tree/dev/pkg/gpu) | Portable GPU host primitives, resource tracking and a simulated backend. | Direct NVIDIA driver execution with a private context. |
-| [BML bml.gpu](https://github.com/mozayed007/BML/tree/main/packages/gpu) | CPU-default ML backend with optional CUDA through a runtime-loaded C shim. | Direct Blood FFI for user-supplied PTX. The application chooses fallback behavior. |
+| [BML bml.gpu](https://github.com/mozayed007/BML/tree/main/packages/gpu) | CPU-default ML backend with optional CUDA through a runtime-loaded C shim. | Runtime-loaded CUDA driver with a small [launch helper](../pkg/cuda/launch.c) for the parameter buffer. The application chooses fallback behavior. |
