@@ -13,6 +13,13 @@ Scales, activations, rotary tables and cache entries use f32. Each layer writes
 keys and values directly into its current cache row. The GPU chooses the
 next token with argmax.
 
+On Metal, one kernel projects query, key and value rows. A second computes
+the gate and up projections and applies SwiGLU before writing the result.
+Token selection reduces 151,936 scores to 512 candidate IDs in a reusable
+2 KiB buffer, then picks the highest score, resolving ties by lowest token
+ID. This reduces dispatches per decode step from 480 to 369. CUDA keeps
+the original PTX kernels.
+
 ## Reproduce
 
 Use Blood 0.0.25, Clang 16+, Python 3.12 and a sibling checkout of
@@ -25,7 +32,9 @@ against this package. Allow several GB for the fixture and reference.
   a Metal device capable of allocating the 1,192,263,680-byte weights buffer.
 
 Run from the repository root. The first Python command after downloading
-the weights exports them and computes the CPU reference.
+the weights exports them and computes the CPU reference. The build script
+also runs projection and token selection tests without weights when a
+Metal device is available.
 
 ```sh
 sh tests/qwen/build.sh ../blood-incantation
@@ -54,17 +63,24 @@ fixture by repeating the final two commands.
 
 ## Apple M1 Pro results
 
-All 32 greedy tokens matched in every run. Across 4,861,952 logits, the
-maximum absolute error was 0.00005055 and the mean was 0.00000355.
-The Metal timings below use the host clock with API validation disabled.
-Vocabulary projection timing includes command encoding, submission and
-completion for batches of 100 dispatches.
+Median decode throughput rose **25.2%** and time to first token fell
+**13.6%**. The baseline and optimized decoder produced byte-identical
+logits and token sequences on this fixture. All 32 tokens matched CPU
+Transformers in every run. Across 4,861,952 logits, the maximum absolute
+error was 0.00005055 and the mean was 0.00000355.
 
-| Warm run | First token (ms) | Decode (tokens/s) | Vocabulary GEMV (ms) |
+| Build | First token (ms) | Decode (tokens/s) | Vocabulary GEMV (ms) |
 | --- | ---: | ---: | ---: |
-| 1 | 49.11 | 78.19 | 1.702 |
-| 2 | 48.91 | 78.16 | 1.698 |
-| 3 | 48.74 | 78.26 | 1.698 |
+| Baseline (`e797129`) | 51.53 | 75.16 | 1.673 |
+| Dispatch changes only (`107a5c0`) | 50.76 | 75.95 | 1.667 |
+| Dispatch and Metal kernels | 44.54 | 94.13 | 1.669 |
+
+Values are medians of nine warm runs per build on the same Mac, with
+Metal API validation disabled. The build order rotated over three rounds,
+with each binary run once per round. Each invocation saves the logits,
+then times three runs with resident weights. The host clock includes
+command encoding, submission and completion. Each vocabulary GEMV trial
+averages 100 dispatches.
 
 ## Tesla T4 results from the original CUDA runner
 

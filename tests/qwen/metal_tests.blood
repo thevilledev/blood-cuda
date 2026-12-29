@@ -1,0 +1,91 @@
+namespace qwen
+
+// Exercise the real two-pass launch without needing a model download.
+priv fn check_selection(mut ctx: compute.Context, ops: Kernels) needs { compute.Drivers } fails { compute.Error } {
+    let logits = compute.allocate(mut ctx, VOCAB * 4)?
+    let token = compute.allocate(mut ctx, 4)?
+    let scores: Vec<u8> = Vec.filled(VOCAB * 4, 0)
+    for i: u64 in 0..VOCAB { scores.put_u32_le(i * 4, 0xc0000000) } // -2.0
+    // All equal, the last element, then ties across groups and within a
+    // second-pass lane. A candidate from an earlier group can have a larger ID.
+    let result: [u8; 4] = [0; 4]
+    for index: u64 in [0u64, VOCAB - 1, 16384, 1024, 31, 1] {
+        let score: f32 = if index == 0 { -2.0 } else { -1.0 }
+        scores.put_u32_le(index * 4, score.to_bits())
+        compute.upload(ctx, logits, 0, scores)?
+        let before = std.perf.heap_allocs()
+        select_token(ctx, ops, logits, token)?
+        assert std.perf.heap_allocs() == before
+        compute.download(ctx, token, 0, mut result)?
+        assert std.bytes.load_u32_le(result, 0) == index.to_u32()
+    }
+}
+
+// Only column zero contributes. Alternating row signs and different weights
+// for Q, K and V expose indexing errors at both projection boundaries.
+priv fn matrix(mut ctx: compute.Context, rows: u64, bits: u16) -> compute.Buffer
+    needs { compute.Drivers } fails { compute.Error } {
+    let data: Vec<u8> = Vec.filled(rows * WIDTH * 2, 0)
+    for i: u64 in 0..rows {
+        data.put_u16_le(i * WIDTH * 2, if i % 2 == 0 { bits } else { bits | 0x8000 })
+    }
+    let buffer = compute.allocate(mut ctx, data.len())?
+    compute.upload(ctx, buffer, 0, data)?
+    buffer
+}
+
+priv fn check_outputs(ctx: compute.Context, buffer: compute.Buffer, even: f32, odd: f32)
+    needs { compute.Drivers } fails { compute.Error } {
+    let data: Vec<u8> = Vec.filled(compute.size(buffer), 0)
+    let dst = data.view_of_mut()
+    compute.download(ctx, buffer, 0, mut dst)?
+    for i: u64 in 0..data.len() / 4 {
+        let expected = if i % 2 == 0 { even } else { odd }
+        let actual = f32.from_bits(std.bytes.load_u32_le(data, 4 * i))
+        assert (actual - expected).abs() < 0.00001
+    }
+}
+
+priv fn check_projections(mut ctx: compute.Context, ops: Kernels) needs { compute.Drivers } fails { compute.Error } {
+    let .Metal { qkv, gated, .. } = ops.backend else { fail .WrongBackend }
+    let x = compute.allocate(mut ctx, STRIDE)?
+    let input: Vec<u8> = Vec.filled(STRIDE, 0)
+    input.put_u32_le(0, 0x3f800000)
+    compute.upload(ctx, x, 0, input)?
+    let qw = matrix(mut ctx, 2 * WIDTH, 0x3c00)?
+    let kw = matrix(mut ctx, WIDTH, 0x4000)?
+    let vw = matrix(mut ctx, WIDTH, 0x4200)?
+    let q = compute.allocate(mut ctx, 2 * STRIDE)?
+    let k = compute.allocate(mut ctx, STRIDE)?
+    let v = compute.allocate(mut ctx, STRIDE)?
+    compute.dispatch(ctx, qkv, grid(1024, 128), [
+        .Device(x), .Device(qw), .Device(kw), .Device(vw), .Device(q), .Device(k), .Device(v)])?
+    check_outputs(ctx, q, 1.0, -1.0)?
+    check_outputs(ctx, k, 2.0, -2.0)?
+    check_outputs(ctx, v, 3.0, -3.0)?
+
+    let gate = matrix(mut ctx, 3 * WIDTH, 0x3c00)?
+    let up = matrix(mut ctx, 3 * WIDTH, 0x4000)?
+    let out = compute.allocate(mut ctx, 3 * STRIDE)?
+    compute.dispatch(ctx, gated, grid(768, 128), [.Device(x), .Device(gate), .Device(up), .Device(out)])?
+    check_outputs(ctx, out, 1.4621172, 0.5378828)?
+}
+
+test "Metal Qwen projections and first-maximum selection" {
+    assert PARTIALS >= 32 && PARTIALS.to_u64() * 32 <= VOCAB
+    provide { std.Unsafe } {
+        provide { compute.Drivers } {
+            let ctx = compute.open(.Metal) catch {
+                compute.Error.Metal(.NoDevice) => {
+                    std.test.skip("Metal device unavailable")
+                    return
+                },
+                _ => ?,
+            }
+            defer { let _ = compute.close(move ctx) }
+            let ops = kernels(mut ctx)?
+            check_selection(mut ctx, ops)?
+            check_projections(mut ctx, ops)?
+        }
+    }
+}

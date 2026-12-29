@@ -15,7 +15,7 @@ priv fn generate(ctx: compute.Context, m: Model, prompt: [u64], run: u64)
     for step: u64 in 0..32 {
         normalize(ctx, m.ops, m.hidden, m.norm, m.normalized)?
         project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
-        compute.dispatch(ctx, m.ops.argmax, grid(1, 32), [.Device(m.logits), .Device(m.token), .U32(VOCAB.to_u32())])?
+        select_token(ctx, m.ops, m.logits, m.token)?
         let dst = token_bytes.view_of_mut()
         compute.download(ctx, m.token, 0, mut dst)?
         if step == 0 { first = std.perf.now_ns() }
