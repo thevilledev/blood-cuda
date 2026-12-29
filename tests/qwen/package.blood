@@ -3,7 +3,7 @@ Package {
     src: "."
     entry: "qwen.main"
     ffi: Ffi {}
-    caps: [.Stdio, .Fs]
+    caps: [.Stdio, .Fs, .Env]
     deps: [
         Dep { name: "metal", caps: [], allow_ffi: true },
         Dep { name: "compute", caps: [], allow_ffi: true },

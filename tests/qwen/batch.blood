@@ -1,0 +1,86 @@
+namespace qwen
+
+// The fixture has 32 independent, equal-length sequences. A projection
+// produces one 32 x 32 tile per SIMD group, with no padding or masked rows.
+priv const BATCH: u64 = 32
+
+priv struct Batch {
+    priv gather: compute.Kernel
+    priv matmul: compute.Kernel
+    priv add: compute.Kernel
+    priv swiglu: compute.Kernel
+    priv projected: compute.Buffer
+    priv gate: compute.Buffer
+    priv up: compute.Buffer
+}
+
+priv fn batch_kernels(mut ctx: compute.Context) -> Batch needs { compute.Drivers } fails { compute.Error } {
+    let module = compute.load_msl(ctx, batch_msl())?
+    Batch {
+        gather: compute.kernel(ctx, module, c"gather")?,
+        matmul: compute.kernel(ctx, module, c"matmul")?,
+        add: compute.kernel(ctx, module, c"add")?,
+        swiglu: compute.kernel(ctx, module, c"swiglu")?,
+        projected: compute.allocate(mut ctx, BATCH * STRIDE)?,
+        gate: compute.allocate(mut ctx, BATCH * 3 * STRIDE)?,
+        up: compute.allocate(mut ctx, BATCH * 3 * STRIDE)?
+    }
+}
+
+priv fn matmul(ctx: compute.Context, batch: Batch, x: compute.Buffer, weights: compute.Buffer, out: compute.Buffer)
+    needs { compute.Drivers } fails { compute.Error } {
+    let width = compute.size(x) / (BATCH * 4)
+    let rows = compute.size(out) / (BATCH * 4)
+    if compute.size(x) % (BATCH * 8 * 4) != 0 || compute.size(out) % (BATCH * 32 * 4) != 0 ||
+        compute.size(weights) != rows * width * 2 { fail .Bounds }
+    compute.dispatch(ctx, batch.matmul, grid((rows / 32).to_u32(), 32), [
+        .Device(x), .Device(weights), .Device(out), .U32(width.to_u32()), .U32(rows.to_u32())])?
+}
+
+priv fn batch_msl() -> str {
+    """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+
+    kernel void gather(device const half *table, device const uint *ids, device float *out,
+                       uint i [[thread_position_in_grid]]) {
+        out[i] = float(table[ids[i / 1024] * 1024 + i % 1024]);
+    }
+
+    // X[32, width] * W[rows, width]^T. Transpose while loading the
+    // submatrices so both decoders can use the same row-major f16 weights.
+    kernel void matmul(device const float *x, device const half *weights, device float *out,
+                       constant uint &width, constant uint &rows, uint tile [[threadgroup_position_in_grid]]) {
+        uint col = tile * 32;
+        simdgroup_float8x8 acc[4][4];
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 4; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k = 0; k < width; k += 8) {
+            simdgroup_float8x8 a[4];
+            simdgroup_half8x8 b[4];
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(a[i], x + i * 8 * width + k, width);
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(b[j], weights + (col + j * 8) * width + k, width, ulong2(0), true);
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_store(acc[i][j], out + i * 8 * rows + col + j * 8, rows);
+    }
+
+    kernel void add(device const float *skip, device const float *x, device float *out,
+                    uint i [[thread_position_in_grid]]) {
+        out[i] = skip[i] + x[i];
+    }
+
+    kernel void swiglu(device const float *gate, device const float *up, device float *out,
+                       uint i [[thread_position_in_grid]]) {
+        out[i] = gate[i] / (1.0f + exp(-gate[i])) * up[i];
+    }
+    """
+}

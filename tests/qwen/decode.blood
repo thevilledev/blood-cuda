@@ -84,6 +84,10 @@ priv fn decode_msl() -> str {
                                device const float *qscale, device const float *kscale,
                                device const float *angles, uint head [[threadgroup_position_in_grid]],
                                uint lane [[thread_index_in_threadgroup]]) {
+        uint sequence = head / 24;
+        head %= 24;
+        q += sequence * 2048;
+        k += sequence * 1024;
         device float *x = head < 16 ? q + head * 128 : k + (head - 16) * 128;
         device const float *scale = head < 16 ? qscale : kscale;
         float v[4], sum = 0;
@@ -124,8 +128,10 @@ priv fn decode_msl() -> str {
 
     // One candidate per group. Every lane starts at a valid vocabulary index.
     kernel void partial_argmax(device const float *logits, device uint *out, constant uint &count,
-                               uint i [[thread_position_in_grid]], uint stride [[threads_per_grid]],
-                               uint group [[threadgroup_position_in_grid]]) {
+                               uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]],
+                               uint2 group [[threadgroup_position_in_grid]]) {
+        uint i = pos.x, stride = size.x;
+        logits += pos.y * count;
         uint best = i;
         float peak = logits[i];
         for (uint j = i + stride; j < count; j += stride) {
@@ -137,14 +143,17 @@ priv fn decode_msl() -> str {
         float highest = simd_max(peak);
         uint first = simd_min(peak == highest ? best : count);
         // Never feed the sentinel to the next pass, even for an all-NaN group.
-        if (i % 32 == 0) out[group] = first < count ? first : best;
+        if (i % 32 == 0) out[group.y * (stride / 32) + group.x] = first < count ? first : best;
     }
 
     // Strided groups can visit equal maxima out of order. Break ties by
     // original token ID both within each lane and across the SIMD group.
     kernel void argmax(device const float *logits, device uint *out,
                        device const uint *partials, constant uint &count,
+                       constant uint &vocab, uint2 group [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]]) {
+        logits += group.y * vocab;
+        partials += group.y * count;
         uint best = partials[lane];
         float peak = logits[best];
         for (uint j = lane + 32; j < count; j += 32) {
@@ -156,7 +165,7 @@ priv fn decode_msl() -> str {
         }
         float highest = simd_max(peak);
         uint first = simd_min(peak == highest ? best : 0xffffffffu);
-        if (lane == 0) out[0] = first == 0xffffffffu ? best : first;
+        if (lane == 0) out[group.y] = first == 0xffffffffu ? best : first;
     }
     """
 }

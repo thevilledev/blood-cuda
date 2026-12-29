@@ -1,16 +1,18 @@
 namespace qwen
 
-priv fn generate(ctx: compute.Context, m: Model, prompt: [u64], run: u64)
+priv fn generate(ctx: compute.Context, m: Model, prompt: [u8], run: u64, prefix: str)
     needs { compute.Drivers, std.sys.Stdio, std.sys.Fs } fails { compute.Error, std.sys.IoError } {
-    if prompt.is_empty() || prompt.len() > CAPACITY - 31 { fail .Bounds }
+    let bytes = m.ops.count * 4
+    let length = prompt.len() / bytes
+    if length == 0 || prompt.len() % bytes != 0 || length > CAPACITY - 31 { fail .Bounds }
     let validate = run == 0
-    let all_logits: Vec<u8> = []
-    let tokens: Vec<u8> = []
-    let token_bytes: Vec<u8> = Vec.filled(4, 0)
+    let all_logits: Vec<u8> = Vec.with_capacity(if validate { VOCAB * bytes * 32 } else { 0 })
+    let tokens: Vec<u8> = Vec.with_capacity(bytes * 32)
+    let token_bytes: Vec<u8> = Vec.filled(bytes, 0)
     let start = std.perf.now_ns()
     let first = start
-    for i: u64 in 0..prompt.len() {
-        forward(ctx, m, prompt[i], i)?
+    for i: u64 in 0..length {
+        forward(ctx, m, prompt[i * bytes..(i + 1) * bytes], i)?
     }
     for step: u64 in 0..32 {
         normalize(ctx, m.ops, m.hidden, m.norm, m.normalized)?
@@ -21,46 +23,67 @@ priv fn generate(ctx: compute.Context, m: Model, prompt: [u64], run: u64)
         if step == 0 { first = std.perf.now_ns() }
         tokens.append_copy(token_bytes)
         if validate {
-            let data: Vec<u8> = Vec.filled(VOCAB * 4, 0)
+            let data: Vec<u8> = Vec.filled(VOCAB * bytes, 0)
             let view_data = data.view_of_mut()
             compute.download(ctx, m.logits, 0, mut view_data)?
             all_logits.append_move(move data)
         }
         if step < 31 {
-            let token = std.bytes.load_u32_le(token_bytes, 0)
-            forward(ctx, m, token.to_u64(), prompt.len() + step)?
+            forward(ctx, m, token_bytes, length + step)?
         }
     }
     let end = std.perf.now_ns()
     if validate {
-        std.sys.Fs.write("logits.bin", all_logits)?
+        std.sys.Fs.write("${prefix}logits.bin", all_logits)?
     } else {
         let ttft = (first - start).to_f64() / 1000000.0
         let rate = 31000000000.0 / (end - first).to_f64()
-        std.sys.Stdio.eprintln("TTFT $ttft ms, decode $rate tokens/s")
-        std.sys.Fs.write("tokens-$run.bin", tokens)?
+        if m.ops.count == BATCH {
+            let total = rate * BATCH.to_f64()
+            std.sys.Stdio.eprintln("Batch $BATCH, TTFT $ttft ms, aggregate $total tokens/s, per sequence $rate tokens/s")
+        } else {
+            std.sys.Stdio.eprintln("TTFT $ttft ms, decode $rate tokens/s")
+        }
+        std.sys.Fs.write("${prefix}tokens-$run.bin", tokens)?
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Stdio }
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { compute.Error, cuda.Error, std.sys.IoError, std.Malformed, std.Overflow } {
-    let prompt: Vec<u64> = []
-    for line in std.sys.Fs.read_text("prompt.txt")?.split("\n") {
-        if !line.is_empty() { prompt.push(std.num.parse_u64(line)?) }
+    let args = std.os.args()
+    if args.len() > 1 || (args.len() == 1 && args[0] != "--batch") {
+        std.sys.Stdio.eprintln("Usage: decode [--batch]")
+        return 1
+    }
+    let batched = args.len() == 1
+    if batched && !(std.os.target() is .MacOs) {
+        std.sys.Stdio.eprintln("Batch decoding requires Apple silicon and Metal")
+        return 1
+    }
+    let count = if batched { BATCH } else { 1 }
+    let prefix = if batched { "batch-" } else { "" }
+    let prompt = std.bytes.Bytes.new()
+    for line in std.sys.Fs.read_text("${prefix}prompt.txt")?.split("\n") {
+        if !line.is_empty() {
+            let id = std.num.parse_u64(line)?
+            if id >= VOCAB { fail compute.Error.Bounds }
+            prompt.push_u32_le(id.to_u32())
+        }
     }
     provide { std.Unsafe } {
         provide { compute.Drivers } {
             let backend: compute.Backend = if std.os.target() is .MacOs { .Metal } else { .Cuda(0) }
             let ctx = compute.open(backend)?
             defer { let _ = compute.close(move ctx) }
-            let m = load(mut ctx, std.sys.Fs.read("weights.bin")?)?
-            generate(ctx, m, prompt, 0)?
-            for run: u64 in 1..4 { generate(ctx, m, prompt, run)? }
+            let m = load(mut ctx, std.sys.Fs.read("weights.bin")?, count)?
+            for run: u64 in 0..4 { generate(ctx, m, prompt.view_of(), run, prefix)? }
+            if batched { return 0 }
             if backend is .Metal {
                 time_metal_gemv(ctx, m)?
             } else {
                 time_gemv(ctx, compute.cuda_context(ctx)?, m)?
             }
+            0
         }
     }
 }
