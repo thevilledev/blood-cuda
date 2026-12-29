@@ -1,6 +1,20 @@
-# Run a generated projection with incantation.ptx
+# Check matrix projections
 
-From the blood-cuda root, use the [GPU test](../tests/gpu/main.blood)
+Both backends compute `Y = X Wᵀ` with and without a bias vector. They share
+[input generation and a CPU reference](../tests/projection/cases.blood).
+Small integer values let the test compare every f32 exactly. The 1-, 32-
+and 33-row cases exercise short, full and partial tiles.
+
+## Metal
+
+Run `sh tests/metal.sh` on Apple silicon. The [MSL kernel](../tests/metal/main.blood)
+uses row-major weights, a 2D grid with 16 × 8 threads per group and a bounds check
+for the last tile. The input, weights, bias and output occupy the first four
+buffer slots. The remaining arguments are three dimensions and a bias flag.
+
+## CUDA with incantation.ptx
+
+From the repository root, run the [GPU test](../tests/cuda/main.blood)
 with a sibling checkout of [blood-incantation](https://github.com/thevilledev/blood-incantation).
 Use the [README toolchain and GPU requirements](../README.md).
 

@@ -1,0 +1,78 @@
+namespace metal_tests
+
+// Use a 2D grid with a masked tail. Inputs and weights are row-major.
+priv fn project(ctx: metal.Context) -> metal.Kernel needs { metal.Driver } fails { metal.Error } {
+    let module = metal.load(ctx, """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void project(device const float *x [[buffer(0)]],
+                            device const float *weights [[buffer(1)]],
+                            device const float *bias [[buffer(2)]],
+                            device float *y [[buffer(3)]],
+                            constant uint &rows [[buffer(4)]],
+                            constant uint &inputs [[buffer(5)]],
+                            constant uint &outputs [[buffer(6)]],
+                            constant uint &biased [[buffer(7)]],
+                            uint2 pos [[thread_position_in_grid]]) {
+            uint row = pos.y, col = pos.x;
+            if (row >= rows || col >= outputs) return;
+            float sum = biased ? bias[col] : 0.0f;
+            for (uint k = 0; k < inputs; k++)
+                sum = fma(x[row * inputs + k], weights[col * inputs + k], sum);
+            y[row * outputs + col] = sum;
+        }
+        """)?
+    metal.kernel(ctx, module, c"project")?
+}
+
+priv fn check_projection(mut ctx: metal.Context, entry: metal.Kernel, dims: projection_cases.Shape)
+    needs { metal.Driver, std.sys.Stdio } fails { metal.Error, projection_cases.Mismatch } {
+    let data = projection_cases.data(dims)
+    let rows = dims.rows
+    let inputs = dims.inputs
+    let outputs = dims.outputs
+    let x = metal.allocate(mut ctx, data.input.len() * 4)?
+    let w = metal.allocate(mut ctx, data.weights.len() * 4)?
+    let b = metal.allocate(mut ctx, data.biases.len() * 4)?
+    let y = metal.allocate(mut ctx, rows * outputs * 4)?
+    metal.upload_f32(ctx, x, 0, data.input)?
+    metal.upload_f32(ctx, w, 0, data.weights)?
+    metal.upload_f32(ctx, b, 0, data.biases)?
+    let shape = metal.Launch {
+        grid_x: ((outputs + 15) / 16).to_u32(), grid_y: ((rows + 7) / 8).to_u32(),
+        block_x: 16, block_y: 8
+    }
+    for biased in [false, true] {
+        metal.dispatch(ctx, entry, shape, [
+            .Device(x), .Device(w), .Device(b), .Device(y),
+            .U32(rows.to_u32()), .U32(inputs.to_u32()), .U32(outputs.to_u32()),
+            .U32(if biased { 1 } else { 0 })
+        ])?
+        let actual: Vec<f32> = Vec.filled(rows * outputs, 0.0)
+        let dst = actual.view_of_mut()
+        metal.download_f32(ctx, y, 0, mut dst)?
+        projection_cases.check(dims, data, biased, actual)?
+    }
+    for buffer in [x, w, b, y] { metal.free(mut ctx, buffer)? }
+    std.sys.Stdio.eprintln("Passed rows=$rows inputs=$inputs outputs=$outputs with and without bias")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { metal.Error, projection_cases.Mismatch, Failure } {
+    provide { std.Unsafe } {
+        provide { metal.Driver } {
+            let ctx = metal.open() catch {
+                metal.Error.NoDevice => {
+                    std.sys.Stdio.eprintln("SKIP: no Metal device")
+                    return 77
+                },
+                _ => ?,
+            }
+            defer { let _ = metal.close(move ctx) }
+            check_buffers(mut ctx)?
+            check_dispatch(mut ctx)?
+            let entry = project(ctx)?
+            for dims in projection_cases.shapes() { check_projection(mut ctx, entry, dims)? }
+            0
+        }
+    }
+}

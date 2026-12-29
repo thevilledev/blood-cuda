@@ -5,6 +5,7 @@ Package {
     ffi: Ffi {}
     caps: [.Stdio]
     deps: [
+        Dep { name: "projection_cases", caps: [] },
         Dep { name: "incantation.ptx", caps: [] },
         Dep { name: "cuda", caps: [], allow_ffi: true }
     ]

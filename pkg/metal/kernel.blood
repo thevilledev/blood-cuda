@@ -1,0 +1,66 @@
+namespace metal
+
+@derive(Copy)
+pub struct Module { priv owner: u64, priv handle: u64 }
+
+@derive(Copy)
+pub struct Kernel { priv owner: u64, priv handle: u64 }
+
+/// Grid dimensions count threadgroups. Block dimensions count threads per group.
+@repr(C)
+@derive(Copy)
+pub struct Launch {
+    pub grid_x: u32
+    pub grid_y: u32 = 1
+    pub grid_z: u32 = 1
+    pub block_x: u32
+    pub block_y: u32 = 1
+    pub block_z: u32 = 1
+}
+
+/// Compile UTF-8 Metal Shading Language source for this device.
+pub fn load(ctx: Context, source: str) -> Module needs { Driver } fails { Error } {
+    let handle = Driver.load(ctx.handle, std.bytes.of_str(source))
+    if handle == 0 { fail .Compile(message(ctx)) }
+    Module { owner: ctx.owner, handle }
+}
+
+pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs { Driver } fails { Error } {
+    if module.owner != ctx.owner { fail .WrongContext }
+    let handle = Driver.kernel(ctx.handle, module.handle, name)
+    if handle == 0 { fail .Pipeline(message(ctx)) }
+    Kernel { owner: ctx.owner, handle }
+}
+
+@derive(Copy)
+pub enum Arg { Device(Buffer), U64(u64), U32(u32), F32(f32) }
+
+// Mirrors BGMetalBinding. A zero handle selects inline scalar bytes.
+@repr(C)
+@derive(Copy)
+priv struct Binding { priv handle: u64 = 0, priv value: u64, priv bytes: u64 }
+
+priv fn bind(ctx: Context, arg: Arg) -> Binding fails { Error } {
+    match arg {
+        .Device(buffer) => {
+            if buffer.capacity == 0 { fail .BadArgument }
+            let item = allocation(ctx, buffer)?
+            Binding { handle: item.handle, value: buffer.start, bytes: buffer.capacity }
+        },
+        .U64(value) => Binding { value, bytes: 8 },
+        .U32(value) => Binding { value: value.to_u64(), bytes: 4 },
+        .F32(value) => Binding { value: value.to_bits().to_u64(), bytes: 4 },
+    }
+}
+
+/// Encode one dispatch. Argument i maps to [[buffer(i)]] in the shader.
+pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Driver } fails { Error } {
+    if entry.owner != ctx.owner { fail .WrongContext }
+    if args.len() > 31 { fail .BadArgument }
+    let bindings: Vec<Binding> = Vec.with_capacity(args.len())
+    for arg in args { bindings.push(bind(ctx, arg)?) }
+    let status = Driver.dispatch(ctx.handle, entry.handle, shape, bindings)
+    if status == 1 { fail .BadLaunch }
+    if status == 2 { fail .BadArgument }
+    if status != 0 { fail .Command(message(ctx)) }
+}

@@ -1,6 +1,6 @@
 # Order transfers across streams
 
-The [two-stream test](../tests/gpu/main.blood) uploads four bytes on a
+The [two-stream test](../tests/cuda/main.blood) uploads four bytes on a
 producer stream. A consumer stream waits for the upload, increments one
 32-bit word and downloads it. The host can queue both streams before
 waiting for the result.
