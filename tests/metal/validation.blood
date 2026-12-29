@@ -29,8 +29,13 @@ priv fn check_dispatch(mut ctx: metal.Context) needs { metal.Driver } fails { me
     let module = metal.load(ctx, """
         #include <metal_stdlib>
         using namespace metal;
-        kernel void store(device uint *y [[buffer(0)]], constant ulong &x [[buffer(1)]]) {
+        kernel void store(constant ulong &x [[buffer(1)]], device uint *y [[buffer(0)]]) {
             y[0] = uint(x >> 32);
+        }
+        kernel void sparse(device uint *y [[buffer(1)]]) { y[0] = 1; }
+        kernel void sample_pixel(texture2d<float, access::read> src [[texture(0)]],
+                                 device float *y [[buffer(0)]]) {
+            y[0] = src.read(uint2(0)).r;
         }
         """)?
     if !((try metal.kernel(ctx, module, c"missing")) is .Err(.Pipeline(_))) { fail .Shader }
@@ -51,6 +56,13 @@ priv fn check_dispatch(mut ctx: metal.Context) needs { metal.Driver } fails { me
     if !((try metal.dispatch(ctx, entry, empty, args)) is .Err(.BadLaunch)) { fail .Launch }
     if !((try metal.dispatch(ctx, entry, huge, args)) is .Err(.BadLaunch)) { fail .Launch }
     if !((try metal.dispatch(ctx, entry, shape, [])) is .Err(.BadArgument)) { fail .Binding }
+    // Writable slots cannot use inline bytes. Unsupported layouts must
+    // fail at dispatch, even if a different kernel has the same slot count.
+    let sparse = metal.kernel(ctx, module, c"sparse")?
+    let texture = metal.kernel(ctx, module, c"sample_pixel")?
+    if !((try metal.dispatch(ctx, sparse, shape, [.Device(part)])) is .Err(.BadArgument)) { fail .Binding }
+    if !((try metal.dispatch(ctx, texture, shape, args)) is .Err(.BadArgument)) { fail .Binding }
+    if !((try metal.dispatch(ctx, entry, shape, [.U32(0), .U64(0)])) is .Err(.BadArgument)) { fail .Binding }
     let short: Vec<metal.Arg> = [.Device(part), .U32(1)]
     if !((try metal.dispatch(ctx, entry, shape, short)) is .Err(.BadArgument)) { fail .Binding }
     let misaligned: Vec<metal.Arg> = [.Device(metal.slice(buffer, 1, 4)?), .U64(1)]
@@ -63,6 +75,11 @@ priv fn check_dispatch(mut ctx: metal.Context) needs { metal.Driver } fails { me
     let dst = bytes.view_of_mut()
     metal.download(ctx, buffer, 0, mut dst)?
     if bytes[0] != 0 || bytes[4] != 42 || bytes[8] != 0 { fail .Transfer }
+    // Reuse the pipeline with a new offset and value after a sync.
+    metal.dispatch(ctx, entry, shape, [.Device(buffer), .U64(77u64 << 32)])?
+    let check: [u8; 12] = [0; 12]
+    metal.download(ctx, buffer, 0, mut check)?
+    if check[0] != 77 || check[4] != 42 || check[8] != 0 { fail .Transfer }
     metal.free(mut ctx, buffer)?
     if !((try metal.dispatch(ctx, entry, shape, args)) is .Err(.InvalidBuffer)) { fail .Lifetime }
 }
