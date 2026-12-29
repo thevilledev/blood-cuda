@@ -92,11 +92,29 @@ throughput uses the sum of decode times across all prompts. Both modes
 exclude model loading, compilation, tokenization and prompt processing
 from decode throughput.
 
-On an M1 Pro, three warm runs gave **903.22 tokens/s aggregate** versus
-**109.28 tokens/s sequentially** for the same prompts. Each sequence in
-the batch ran at 28.23 tokens/s with a median 156.69 ms to first token.
-All 1,024 greedy IDs matched CPU Transformers. The maximum absolute
-error across 155,582,464 logits was 0.000123.
+For projections with up to 3,072 output rows, four SIMD groups split
+each tile along its inner dimension. The kernel writes four partial
+sums into a reusable 1.5 MiB buffer. A second dispatch combines them
+and adds the residual where needed. The vocabulary projection has
+enough independent tiles to run without splitting.
+
+### Apple M1 Pro batch results
+
+| Same 32 prompts | Aggregate tokens/s | Tokens/s per active sequence | First token (ms) |
+| --- | ---: | ---: | ---: |
+| Sequential | 109.20 | 109.20 | — |
+| Batch of 32 (`9dca29e`) | 904.21 | 28.26 | 156.88 |
+| Batch of 32 with split-K | 1,326.96 | 41.47 | 100.09 |
+
+The batch results are medians of nine warm runs per build, interleaved
+with Metal API validation disabled. The sequential script reports the
+median of three complete passes. Split-K raised aggregate throughput by
+**46.8%** over the initial batch implementation and **12.15×** over
+sequential execution. Individual requests have higher latency in a batch.
+
+All 1,024 greedy IDs matched CPU Transformers in every run. The maximum
+absolute error across 155,582,464 logits was 0.000149, within the 0.001
+threshold. Splitting changes the summation order.
 
 ## Apple M1 Pro single-stream results
 
