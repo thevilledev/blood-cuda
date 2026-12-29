@@ -1,0 +1,40 @@
+namespace compute
+
+pub linear enum Context { Cuda(cuda.Context), Metal(metal.Context) }
+pub bundle Drivers = { cuda.Driver, metal.Driver }
+
+pub enum Error { Cuda(cuda.Error), Metal(metal.Error), WrongBackend, Bounds }
+
+@derive(Copy)
+pub enum Backend { Cuda(i32), Metal }
+
+pub fn open(backend: Backend) -> Context needs { Drivers } fails { Error } {
+    match backend {
+        .Cuda(ordinal) => .Cuda(cuda.open(ordinal) catch { e => fail .Cuda(e) }),
+        .Metal => .Metal(metal.open() catch { e => fail .Metal(e) }),
+    }
+}
+
+pub fn cuda_context(ctx: Context) -> view cuda.Context fails { Error } {
+    let .Cuda(c) = ctx else { fail .WrongBackend }
+    c
+}
+
+pub fn metal_context(ctx: Context) -> view metal.Context fails { Error } {
+    let .Metal(m) = ctx else { fail .WrongBackend }
+    m
+}
+
+pub fn close(move ctx: Context) -> i32 needs { Drivers } {
+    match move ctx {
+        .Cuda(c) => cuda.close(move c),
+        .Metal(m) => metal.close(move m),
+    }
+}
+
+pub fn sync(ctx: Context) needs { Drivers } fails { Error } {
+    match ctx {
+        .Cuda(c) => cuda.sync(c) catch { e => fail .Cuda(e) },
+        .Metal(m) => metal.sync(m) catch { e => fail .Metal(e) },
+    }
+}

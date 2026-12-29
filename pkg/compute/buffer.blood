@@ -1,0 +1,79 @@
+namespace compute
+
+@derive(Copy)
+pub enum Buffer { Cuda(cuda.Buffer), Metal(metal.Buffer) }
+
+pub fn size(buffer: Buffer) -> u64 {
+    match buffer {
+        .Cuda(b) => cuda.size(b),
+        .Metal(b) => metal.size(b),
+    }
+}
+
+pub fn slice(buffer: Buffer, offset: u64, bytes: u64) -> Buffer fails { Error } {
+    match buffer {
+        .Cuda(b) => .Cuda(cuda.slice(b, offset, bytes) catch { e => fail .Cuda(e) }),
+        .Metal(b) => .Metal(metal.slice(b, offset, bytes) catch { e => fail .Metal(e) }),
+    }
+}
+
+// Restore the linear context before propagating a failed allocation or free.
+pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Drivers } fails { Error } {
+    match move ctx {
+        .Cuda(c) => {
+            let result = try cuda.allocate(mut c, bytes)
+            ctx = .Cuda(move c)
+            match result {
+                .Ok(b) => .Cuda(b),
+                .Err(e) => fail .Cuda(e),
+            }
+        },
+        .Metal(m) => {
+            let result = try metal.allocate(mut m, bytes)
+            ctx = .Metal(move m)
+            match move result {
+                .Ok(b) => .Metal(b),
+                .Err(e) => fail .Metal(e),
+            }
+        },
+    }
+}
+
+pub fn free(mut ctx: Context, buffer: Buffer) needs { Drivers } fails { Error } {
+    match move ctx {
+        .Cuda(c) => {
+            let .Cuda(b) = buffer else {
+                ctx = .Cuda(move c)
+                fail .WrongBackend
+            }
+            let result = try cuda.free(mut c, b)
+            ctx = .Cuda(move c)
+            if result is .Err(e) { fail .Cuda(e) }
+        },
+        .Metal(m) => {
+            let .Metal(b) = buffer else {
+                ctx = .Metal(move m)
+                fail .WrongBackend
+            }
+            let result = try metal.free(mut m, b)
+            ctx = .Metal(move m)
+            if move result is .Err(e) { fail .Metal(e) }
+        },
+    }
+}
+
+pub fn upload(ctx: Context, buffer: Buffer, offset: u64, src: [u8]) needs { Drivers } fails { Error } {
+    match (ctx, buffer) {
+        (.Cuda(c), .Cuda(b)) => cuda.upload(c, b, offset, src) catch { e => fail .Cuda(e) },
+        (.Metal(m), .Metal(b)) => metal.upload(m, b, offset, src) catch { e => fail .Metal(e) },
+        _ => fail .WrongBackend,
+    }
+}
+
+pub fn download(ctx: Context, buffer: Buffer, offset: u64, mut dst: [u8]) needs { Drivers } fails { Error } {
+    match (ctx, buffer) {
+        (.Cuda(c), .Cuda(b)) => cuda.download(c, b, offset, mut dst) catch { e => fail .Cuda(e) },
+        (.Metal(m), .Metal(b)) => metal.download(m, b, offset, mut dst) catch { e => fail .Metal(e) },
+        _ => fail .WrongBackend,
+    }
+}

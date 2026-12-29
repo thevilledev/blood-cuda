@@ -2,3 +2,4 @@
 .blood-db/
 target/
 /parity
+/compute-parity

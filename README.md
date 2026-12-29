@@ -1,33 +1,64 @@
-# blood-cuda
+# blood-gpu
 
-Run PTX kernels from [Blood](https://github.com/anomalyco/blood) on Linux x86-64.
-The `cuda` package loads the NVIDIA driver (`libcuda.so.1`) at runtime.
-You can build and test without a GPU or the CUDA Toolkit.
+Run compute kernels from [Blood](https://github.com/anomalyco/blood) on NVIDIA
+GPUs and Apple silicon. Choose the native package for your platform, or use
+`compute` to run the same host code with a kernel for each backend.
 
-## Try it on a CPU
+| Package | Platform | Kernel format | Example |
+| --- | --- | --- | --- |
+| [cuda](docs/usage.md) | Linux x86-64 | NVIDIA PTX | [Packed parameters and module globals](examples/parity/main.blood) |
+| [metal](docs/metal.md) | macOS 15+ on Apple silicon | Metal Shading Language (MSL) | [Two dispatches on one buffer](examples/metal/main.blood) |
+| [compute](docs/compute.md) | Both | PTX and MSL | [One program, two backends](examples/compute/main.blood) |
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
-Clang 16+ and a C compiler available as `cc`. If your default Clang is older,
-set `BLOOD_CC` to the path of the newer compiler.
+The existing `cuda` package still loads `libcuda.so.1` at runtime. CUDA users
+can keep their imports and build without the CUDA Toolkit. Blood links Apple's
+Metal and Foundation frameworks on macOS when the Metal package is used.
+
+## Get started
+
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+and Clang 16+. On macOS, install Xcode Command Line Tools. Set `BLOOD_CC` if
+you need to choose a newer Clang.
 
 ```sh
-git clone https://github.com/thevilledev/blood-cuda.git
-cd blood-cuda
+git clone https://github.com/thevilledev/blood-cuda.git blood-gpu
+cd blood-gpu
+blood check && blood lint && blood test
+blood build compute_parity.main -o compute-parity
+```
+
+Run `./compute-parity metal` on a Mac or `./compute-parity cuda` on Linux
+with an NVIDIA GPU. Both versions add seven to four integers and compare
+every output with the CPU.
+
+## Run on Apple silicon
+
+```sh
+sh tests/metal.sh
+```
+
+This builds and runs both Metal examples, checks buffer lifetimes and launch
+errors, and compares six matrix projections against a CPU implementation.
+The script returns 77 if no device is available. On a headless Mac,
+`sh tests/metal.sh --allow-no-device` accepts this one skip after compiling
+the programs. See the [Metal guide](docs/metal.md) for a standalone example.
+
+## Try CUDA on a CPU
+
+```sh
 blood build parity.main -o parity
 sh tests/cpu.sh
 ```
 
-The script runs the [parity example](examples/parity/main.blood) twice
-against a temporary C test driver. A passing run exits with 0 and prints both lines.
+The script uses a temporary C test driver on Linux or macOS. It runs the
+native CUDA example twice, deliberately failing synchronization the second
+time, then checks the shared API.
 
 ```text
 CUDA results match CPU
 CUDA driver status 700
+Compute results match CPU
 ```
-
-The second run deliberately fails synchronization to check error handling.
-To run the rest of the checks from the repository root, use
-`blood check && blood lint && blood test`.
 
 ## Run on an NVIDIA GPU
 
@@ -48,7 +79,7 @@ The example compares every value with the CPU calculation.
 | 77 | `libcuda.so.1` is unavailable. Check that the NVIDIA driver is visible to the process. |
 | 1 | Setup, launch or comparison failed. Check the error printed to stderr. |
 
-## Launch a kernel in Blood
+## Launch a CUDA kernel in Blood
 
 For the example's `double_values` entry, you can replace the manual argument
 packing and first `cuda.launch` call with a typed dispatch. Each thread handles
@@ -66,7 +97,7 @@ before reading the result.
 
 - [Add CUDA to a Blood app](docs/usage.md) and manage contexts, buffers and kernel arguments.
 - [Coordinate streams](docs/streams.md) with pinned transfers and events.
-- [Run a generated projection](docs/projections.md) with `incantation.ptx`.
+- [Compare CUDA and Metal projections](docs/projections.md) with the same CPU reference.
 - [Benchmark Qwen3-0.6B](tests/qwen/README.md) against Transformers.
 - [Compare related libraries](docs/usage.md#related-libraries).
 

@@ -9,6 +9,7 @@ static float data[4];
 static uint64_t params[7];
 static int allocated;
 static int launches;
+static int add_value;
 
 int cuInit(unsigned flags) {
     assert(flags == 0);
@@ -71,13 +72,15 @@ int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t bytes) {
 }
 
 int cuModuleLoadData(void **module, const char *code) {
-    assert(strstr(code, ".entry double_values") && strstr(code, ".entry negate"));
+    add_value = strstr(code, ".entry add_value") != NULL;
+    assert(add_value || (strstr(code, ".entry double_values") && strstr(code, ".entry negate")));
     *module = params;
     return 0;
 }
 
 int cuModuleGetFunction(void **kernel, void *module, const char *name) {
     assert(module == params);
+    if (add_value) assert(strcmp(name, "add_value") == 0);
     *kernel = strcmp(name, "double_values") == 0 ? (void *)data : (void *)params;
     return 0;
 }
@@ -94,7 +97,18 @@ int cuLaunchKernel(void *kernel, unsigned gx, unsigned gy, unsigned gz,
                    void *stream, void **args, void **extra) {
     assert(gx == 1 && gy == 1 && gz == 1 && bx == 4 && by == 1 && bz == 1);
     assert(!shared && !stream && !args && allocated);
-    if (launches++ == 0) {
+    if (add_value) {
+        assert(kernel == params && !launches && *(size_t *)extra[3] == 12);
+        uint64_t address;
+        uint32_t delta, values[4];
+        memcpy(&address, extra[1], sizeof(address));
+        memcpy(&delta, (char *)extra[1] + 8, sizeof(delta));
+        assert(address == (uintptr_t)data && delta == 7);
+        memcpy(values, data, sizeof(values));
+        for (int i = 0; i < 4; ++i) values[i] += delta;
+        memcpy(data, values, sizeof(data));
+        ++launches;
+    } else if (launches++ == 0) {
         assert(kernel == data && (uintptr_t)extra[0] == 1 && (uintptr_t)extra[2] == 2);
         assert(*(size_t *)extra[3] == 8 && *(uint64_t *)extra[1] == (uintptr_t)data && !extra[4]);
         for (int i = 0; i < 4; ++i) data[i] *= 2;
@@ -106,6 +120,6 @@ int cuLaunchKernel(void *kernel, unsigned gx, unsigned gy, unsigned gz,
 }
 
 int cuCtxSynchronize(void) {
-    assert(launches == 2);
+    assert(launches == (add_value ? 1 : 2));
     return getenv("FAIL_SYNC") ? 700 : 0;
 }

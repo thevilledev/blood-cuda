@@ -1,0 +1,10 @@
+Package {
+    name: "compute"
+    src: "."
+    ffi: Ffi {}
+    caps: []
+    deps: [
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "metal", caps: [], allow_ffi: true }
+    ]
+}
