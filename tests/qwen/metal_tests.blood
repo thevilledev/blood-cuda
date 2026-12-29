@@ -21,13 +21,13 @@ priv fn check_selection(mut ctx: compute.Context, ops: Kernels) needs { compute.
     }
 }
 
-// Only column zero contributes. Alternating row signs and different weights
+// Only the last column contributes. Alternating row signs and different weights
 // for Q, K and V expose indexing errors at both projection boundaries.
 priv fn matrix(mut ctx: compute.Context, rows: u64, bits: u16) -> compute.Buffer
     needs { compute.Drivers } fails { compute.Error } {
     let data: Vec<u8> = Vec.filled(rows * WIDTH * 2, 0)
     for i: u64 in 0..rows {
-        data.put_u16_le(i * WIDTH * 2, if i % 2 == 0 { bits } else { bits | 0x8000 })
+        data.put_u16_le(((i + 1) * WIDTH - 1) * 2, if i % 2 == 0 { bits } else { bits | 0x8000 })
     }
     let buffer = compute.allocate(mut ctx, data.len())?
     compute.upload(ctx, buffer, 0, data)?
@@ -47,10 +47,10 @@ priv fn check_outputs(ctx: compute.Context, buffer: compute.Buffer, even: f32, o
 }
 
 priv fn check_projections(mut ctx: compute.Context, ops: Kernels) needs { compute.Drivers } fails { compute.Error } {
-    let .Metal { qkv, gated, .. } = ops.backend else { fail .WrongBackend }
+    let .Metal { qkv, gated, normalize_rope, .. } = ops.backend else { fail .WrongBackend }
     let x = compute.allocate(mut ctx, STRIDE)?
     let input: Vec<u8> = Vec.filled(STRIDE, 0)
-    input.put_u32_le(0, 0x3f800000)
+    input.put_u32_le(STRIDE - 4, 0x3f800000)
     compute.upload(ctx, x, 0, input)?
     let qw = matrix(mut ctx, 2 * WIDTH, 0x3c00)?
     let kw = matrix(mut ctx, WIDTH, 0x4000)?
@@ -63,6 +63,33 @@ priv fn check_projections(mut ctx: compute.Context, ops: Kernels) needs { comput
     check_outputs(ctx, q, 1.0, -1.0)?
     check_outputs(ctx, k, 2.0, -2.0)?
     check_outputs(ctx, v, 3.0, -3.0)?
+
+    // A nonzero residual catches both a dropped add and an incorrect row.
+    let sum = compute.allocate(mut ctx, STRIDE)?
+    project_add(ctx, ops, x, kw, v, sum)?
+    check_outputs(ctx, sum, 5.0, -5.0)?
+
+    // Rotate by a quarter turn. Distinct gains expose swapped Q/K scales.
+    let unit: Vec<u8> = Vec.filled(512, 0)
+    for i: u64 in 0..128 { unit.put_u32_le(i * 4, 0x3f800000) }
+    let qs = compute.allocate(mut ctx, 512)?
+    let ks = compute.allocate(mut ctx, 512)?
+    let angles = compute.allocate(mut ctx, 512)?
+    compute.upload(ctx, qs, 0, unit)?
+    for i: u64 in 0..64 { unit.put_u32_le(i * 4, 0) }
+    compute.upload(ctx, angles, 0, unit)?
+    for i: u64 in 0..128 { unit.put_u32_le(i * 4, 0x40000000) }
+    compute.upload(ctx, ks, 0, unit)?
+    compute.dispatch(ctx, normalize_rope, grid(24, 32), [
+        .Device(q), .Device(k), .Device(qs), .Device(ks), .Device(angles)])?
+    for head: u64 in 0..16 {
+        check_outputs(ctx, compute.slice(q, head * 512, 256)?, -1.0, 1.0)?
+        check_outputs(ctx, compute.slice(q, head * 512 + 256, 256)?, 1.0, -1.0)?
+    }
+    for head: u64 in 0..8 {
+        check_outputs(ctx, compute.slice(k, head * 512, 256)?, -2.0, 2.0)?
+        check_outputs(ctx, compute.slice(k, head * 512 + 256, 256)?, 2.0, -2.0)?
+    }
 
     let gate = matrix(mut ctx, 3 * WIDTH, 0x3c00)?
     let up = matrix(mut ctx, 3 * WIDTH, 0x4000)?

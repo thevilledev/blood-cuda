@@ -12,42 +12,55 @@ priv fn decode_msl() -> str {
         out[i] = float(row[i]);
     }
 
-    kernel void gemv(device const float *x, device const half *weights, device float *out,
+    // All projection widths are multiples of 128. Each SIMD group reads
+    // four contiguous elements per lane and accumulates in float.
+    inline float project_row(device const float4 *x, device const half4 *weights,
+                             uint width, uint row, uint lane) {
+        device const half4 *w = weights + row * (width / 4);
+        float4 sum = 0;
+        for (uint k = lane; k < width / 4; k += 32)
+            sum = fma(x[k], float4(w[k]), sum);
+        return simd_sum(dot(sum, float4(1)));
+    }
+
+    kernel void gemv(device const float4 *x, device const half4 *weights, device float *out,
                      constant uint &width, uint i [[thread_position_in_grid]]) {
-        uint row = i / 32, lane = i % 32;
-        float sum = 0;
-        for (uint k = lane; k < width; k += 32)
-            sum = fma(x[k], float(weights[row * width + k]), sum);
-        sum = simd_sum(sum);
-        if (lane == 0) out[row] = sum;
+        float sum = project_row(x, weights, width, i / 32, i % 32);
+        if (i % 32 == 0) out[i / 32] = sum;
+    }
+
+    // Add the residual while the output row is still in a register.
+    kernel void project_add(device const float4 *x, device const half4 *weights,
+                            device const float *skip, device float *out,
+                            constant uint &width, uint i [[thread_position_in_grid]]) {
+        float sum = project_row(x, weights, width, i / 32, i % 32);
+        if (i % 32 == 0) out[i / 32] = skip[i / 32] + sum;
     }
 
     // One dispatch covers 2048 query rows, 1024 key rows and 1024 value rows.
-    kernel void qkv(device const float *x, device const half *qw, device const half *kw,
-                    device const half *vw, device float *q, device float *k, device float *v,
+    kernel void qkv(device const float4 *x, device const half4 *qw, device const half4 *kw,
+                    device const half4 *vw, device float *q, device float *k, device float *v,
                     uint i [[thread_position_in_grid]]) {
         uint row = i / 32, lane = i % 32;
-        device const half *w = row < 2048 ? qw : row < 3072 ? kw : vw;
+        device const half4 *w = row < 2048 ? qw : row < 3072 ? kw : vw;
         device float *out = row < 2048 ? q : row < 3072 ? k : v;
         uint r = row < 2048 ? row : row % 1024;
-        float sum = 0;
-        for (uint j = lane; j < 1024; j += 32)
-            sum = fma(x[j], float(w[r * 1024 + j]), sum);
-        sum = simd_sum(sum);
+        float sum = project_row(x, w, 1024, r, lane);
         if (lane == 0) out[r] = sum;
     }
 
     // Consume both dot products directly, without writing intermediate vectors.
-    kernel void gated(device const float *x, device const half *gate, device const half *up,
+    kernel void gated(device const float4 *x, device const half4 *gate, device const half4 *up,
                       device float *out, uint i [[thread_position_in_grid]]) {
         uint row = i / 32, lane = i % 32;
-        float a = 0, b = 0;
-        for (uint j = lane; j < 1024; j += 32) {
-            a = fma(x[j], float(gate[row * 1024 + j]), a);
-            b = fma(x[j], float(up[row * 1024 + j]), b);
+        device const half4 *g = gate + row * 256;
+        device const half4 *u = up + row * 256;
+        float4 lo = 0, hi = 0;
+        for (uint j = lane; j < 256; j += 32) {
+            lo = fma(x[j], float4(g[j]), lo);
+            hi = fma(x[j], float4(u[j]), hi);
         }
-        a = simd_sum(a);
-        b = simd_sum(b);
+        float a = simd_sum(dot(lo, float4(1))), b = simd_sum(dot(hi, float4(1)));
         if (lane == 0) out[row] = a / (1.0f + exp(-a)) * b;
     }
 
@@ -65,12 +78,27 @@ priv fn decode_msl() -> str {
             out[base + k] = x[base + k] * inv * scale[k];
     }
 
-    kernel void rope(device const float *x, device const float *angles, device float *out,
-                     uint head [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-        uint j = head * 128 + i;
-        float a = x[j], b = x[j + 64], c = angles[i], s = angles[i + 64];
-        out[j] = a * c - b * s;
-        out[j + 64] = a * s + b * c;
+    // One SIMD group per head. Each lane owns both members of two
+    // rotary pairs, so the normalized vector never leaves registers.
+    kernel void normalize_rope(device float *q, device float *k,
+                               device const float *qscale, device const float *kscale,
+                               device const float *angles, uint head [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_threadgroup]]) {
+        device float *x = head < 16 ? q + head * 128 : k + (head - 16) * 128;
+        device const float *scale = head < 16 ? qscale : kscale;
+        float v[4], sum = 0;
+        for (uint i = 0; i < 4; ++i) {
+            v[i] = x[lane + i * 32];
+            sum = fma(v[i], v[i], sum);
+        }
+        float inv = rsqrt(simd_sum(sum) / 128.0f + 1e-6f);
+        for (uint i = 0; i < 2; ++i) {
+            uint j = lane + i * 32;
+            float a = v[i] * inv * scale[j], b = v[i + 2] * inv * scale[j + 64];
+            float c = angles[j], s = angles[j + 64];
+            x[j] = a * c - b * s;
+            x[j + 64] = a * s + b * c;
+        }
     }
 
     // Online softmax, with four components of the 128-wide head per lane.
@@ -92,11 +120,6 @@ priv fn decode_msl() -> str {
             peak = next;
         }
         out[index] = acc / total;
-    }
-
-    kernel void residual(device const float *a, device const float *b, device float *out,
-                         uint i [[thread_position_in_grid]]) {
-        out[i] = a[i] + b[i];
     }
 
     // One candidate per group. Every lane starts at a valid vocabulary index.
