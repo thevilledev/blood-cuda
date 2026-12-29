@@ -1,0 +1,8 @@
+Package {
+    name: "metal_parity"
+    src: "."
+    entry: "metal_parity.main"
+    ffi: Ffi {}
+    caps: [.Stdio]
+    deps: [Dep { name: "metal", caps: [], allow_ffi: true }]
+}

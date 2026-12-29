@@ -1,0 +1,19 @@
+namespace metal
+
+test "host transfer bounds do not wrap" {
+    bounds(12, 4, 2, 4)?
+    bounds(12, 12, 0, 1)?
+    assert (try bounds(12, 13, 0, 1)) is .Err(.Bounds)
+    assert (try bounds(12, 5, 2, 4)) is .Err(.Bounds)
+    assert (try bounds(12, 0, 1u64 << 62, 4)) is .Err(.Bounds)
+}
+
+test "nested slices preserve the key and respect the parent range" {
+    let root = Buffer { key: 1, capacity: 32 }
+    let part = slice(root, 8, 16)?
+    let inner = slice(part, 4, 12)?
+    assert inner.key == root.key && inner.start == 12 && size(inner) == 12 && inner.borrowed
+    assert (try slice(part, 4, 13)) is .Err(.Bounds)
+    assert (try slice(inner, 1u64 << 63, 1)) is .Err(.Bounds)
+    assert size(slice(part, 16, 0)?) == 0
+}

@@ -1,0 +1,93 @@
+namespace qwen
+
+// The fixed decoder uses one 32-thread SIMD group per reduction on Apple
+// silicon. Keep the same argument order and launch shapes as decode_ptx().
+priv fn decode_msl() -> str {
+    """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    kernel void embedding(device const half *row, device float *out,
+                          uint i [[thread_position_in_grid]]) {
+        out[i] = float(row[i]);
+    }
+
+    kernel void gemv(device const float *x, device const half *weights, device float *out,
+                     constant uint &width, uint i [[thread_position_in_grid]]) {
+        uint row = i / 32, lane = i % 32;
+        float sum = 0;
+        for (uint k = lane; k < width; k += 32)
+            sum = fma(x[k], float(weights[row * width + k]), sum);
+        sum = simd_sum(sum);
+        if (lane == 0) out[row] = sum;
+    }
+
+    kernel void rmsnorm(device const float *x, device const float *scale, device float *out,
+                        constant uint &width, constant float &epsilon,
+                        uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+        uint base = row * width;
+        float sum = 0;
+        for (uint k = lane; k < width; k += 32) {
+            float v = x[base + k];
+            sum = fma(v, v, sum);
+        }
+        float inv = rsqrt(simd_sum(sum) / float(width) + epsilon);
+        for (uint k = lane; k < width; k += 32)
+            out[base + k] = x[base + k] * inv * scale[k];
+    }
+
+    kernel void rope(device const float *x, device const float *angles, device float *out,
+                     uint head [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+        uint j = head * 128 + i;
+        float a = x[j], b = x[j + 64], c = angles[i], s = angles[i + 64];
+        out[j] = a * c - b * s;
+        out[j + 64] = a * s + b * c;
+    }
+
+    // Online softmax, with four components of the 128-wide head per lane.
+    kernel void cached_attention(device const float4 *q, device const float4 *keys,
+                                 device const float4 *values, device float4 *out,
+                                 constant uint &count, constant uint &group_size,
+                                 constant uint &stride_bytes, uint head [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+        uint index = head * 32 + lane;
+        uint kv = head / group_size * 32 + lane;
+        float4 query = q[index], acc = 0;
+        float peak = -FLT_MAX, total = 0;
+        for (uint t = 0; t < count; t++, kv += stride_bytes / sizeof(float4)) {
+            float score = simd_sum(dot(query, keys[kv])) * rsqrt(128.0f);
+            float next = max(peak, score);
+            float old = exp(peak - next), weight = exp(score - next);
+            acc = acc * old + values[kv] * weight;
+            total = total * old + weight;
+            peak = next;
+        }
+        out[index] = acc / total;
+    }
+
+    kernel void residual(device const float *a, device const float *b, device float *out,
+                         uint i [[thread_position_in_grid]]) {
+        out[i] = a[i] + b[i];
+    }
+
+    kernel void swiglu(device const float *gate, device const float *up, device float *out,
+                       uint i [[thread_position_in_grid]]) {
+        out[i] = gate[i] / (1.0f + exp(-gate[i])) * up[i];
+    }
+
+    kernel void argmax(device const float *logits, device uint *out, constant uint &count,
+                       uint lane [[thread_index_in_threadgroup]]) {
+        float peak = -FLT_MAX;
+        uint best = lane;
+        for (uint i = lane; i < count; i += 32) {
+            if (logits[i] > peak) {
+                peak = logits[i];
+                best = i;
+            }
+        }
+        float highest = simd_max(peak);
+        uint first = simd_min(peak == highest ? best : count);
+        if (lane == 0) out[0] = first;
+    }
+    """
+}

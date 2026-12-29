@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run from the target directory containing the prepared weights and reference.
 set -eu
+if [ "$(uname -s)" = Darwin ]; then
+    exec ./decode
+fi
 nvidia-smi --query-gpu=name,driver_version --format=csv
 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 -lms 20 > memory.csv &
 sampler=$!

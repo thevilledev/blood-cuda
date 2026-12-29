@@ -5,6 +5,8 @@ Package {
     ffi: Ffi {}
     caps: [.Stdio, .Fs]
     deps: [
+        Dep { name: "metal", caps: [], allow_ffi: true },
+        Dep { name: "compute", caps: [], allow_ffi: true },
         Dep { name: "incantation.ptx", caps: [] },
         Dep { name: "cuda", caps: [], allow_ffi: true }
     ]

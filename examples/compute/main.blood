@@ -1,0 +1,77 @@
+namespace compute_parity
+
+// The two entry points implement the same four-element operation.
+priv fn load(ctx: compute.Context, backend: compute.Backend) -> compute.Module
+    needs { compute.Drivers } fails { compute.Error } {
+    if backend is .Metal {
+        return compute.load_msl(ctx, """
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void add_value(device uint *values, constant uint &n,
+                                  uint i [[thread_position_in_grid]]) {
+                values[i] += n;
+            }
+            """)?
+    }
+    let source = std.bytes.Bytes.new()
+    source.push_str("""
+        .version 7.0
+        .target sm_75
+        .address_size 64
+        .visible .entry add_value(.param .u64 values, .param .u32 n) {
+            .reg .u64 p;
+            .reg .u32 lane, value, delta;
+            ld.param.u64 p, [values];
+            ld.param.u32 delta, [n];
+            mov.u32 lane, %tid.x;
+            mad.wide.u32 p, lane, 4, p;
+            ld.global.u32 value, [p];
+            add.u32 value, value, delta;
+            st.global.u32 [p], value;
+            ret;
+        }
+        """)
+    source.push_str("\n\0")
+    compute.load_ptx(ctx, source.view_of())?
+}
+
+priv fn run(backend: compute.Backend) -> bool needs { compute.Drivers } fails { compute.Error } {
+    let ctx = compute.open(backend)?
+    defer { let _ = compute.close(move ctx) }
+    let module = load(ctx, backend)?
+    let entry = compute.kernel(ctx, module, c"add_value")?
+    let input = std.bytes.Bytes.new()
+    for i: u32 in 0..4 { input.push_u32_le(i) }
+    let buffer = compute.allocate(mut ctx, input.len())?
+    compute.upload(ctx, buffer, 0, input.view_of())?
+    let shape = compute.Launch { grid_x: 1, block_x: 4 }
+    compute.dispatch(ctx, entry, shape, [.Device(buffer), .U32(7)])?
+    compute.sync(ctx)?
+    let result: Vec<u8> = Vec.filled(input.len(), 0)
+    let dst = result.view_of_mut()
+    compute.download(ctx, buffer, 0, mut dst)?
+    compute.free(mut ctx, buffer)?
+    for i: u64 in 0..4 {
+        if std.bytes.load_u32_le(result, i * 4) != i.to_u32() + 7 { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { compute.Error } {
+    let args = std.os.args()
+    if args.len() != 1 || (args[0] != "metal" && args[0] != "cuda") {
+        std.sys.Stdio.eprintln("Usage: compute-parity cuda|metal")
+        return 1
+    }
+    let backend: compute.Backend = if args[0] == "metal" { .Metal } else { .Cuda(0) }
+    provide { std.Unsafe } {
+        provide { compute.Drivers } {
+            if !run(backend)? {
+                std.sys.Stdio.eprintln("Compute result differs from CPU")
+                return 1
+            }
+            std.sys.Stdio.eprintln("Compute results match CPU")
+            0
+        }
+    }
+}

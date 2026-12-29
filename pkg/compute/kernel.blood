@@ -1,0 +1,78 @@
+namespace compute
+
+@derive(Copy)
+pub enum Module { Cuda(cuda.Module), Metal(metal.Module) }
+
+@derive(Copy)
+pub enum Kernel { Cuda(cuda.Kernel), Metal(metal.Kernel) }
+
+@derive(Copy)
+pub enum Arg { Device(Buffer), U64(u64), U32(u32), F32(f32) }
+
+@derive(Copy)
+pub struct Launch {
+    pub grid_x: u32
+    pub grid_y: u32 = 1
+    pub grid_z: u32 = 1
+    pub block_x: u32
+    pub block_y: u32 = 1
+    pub block_z: u32 = 1
+}
+
+pub fn load_ptx(ctx: Context, source: [u8]) -> Module needs { Drivers } fails { Error } {
+    let .Cuda(c) = ctx else { fail .WrongBackend }
+    .Cuda(cuda.load(c, source) catch { e => fail .Cuda(e) })
+}
+
+pub fn load_msl(ctx: Context, source: str) -> Module needs { Drivers } fails { Error } {
+    let .Metal(m) = ctx else { fail .WrongBackend }
+    .Metal(metal.load(m, source) catch { e => fail .Metal(e) })
+}
+
+pub fn kernel(ctx: Context, module: Module, name: std.ffi.CStr) -> Kernel needs { Drivers } fails { Error } {
+    match (ctx, module) {
+        (.Cuda(c), .Cuda(lib)) => .Cuda(cuda.kernel(c, lib, name) catch { e => fail .Cuda(e) }),
+        (.Metal(m), .Metal(lib)) => .Metal(metal.kernel(m, lib, name) catch { e => fail .Metal(e) }),
+        _ => fail .WrongBackend,
+    }
+}
+
+pub fn dispatch(ctx: Context, entry: Kernel, shape: Launch, args: [Arg]) needs { Drivers } fails { Error } {
+    match (ctx, entry) {
+        (.Cuda(c), .Cuda(k)) => {
+            let native: Vec<cuda.Arg> = Vec.with_capacity(args.len())
+            for arg in args {
+                native.push(match arg {
+                    .Device(.Cuda(b)) => .Device(b),
+                    .Device(.Metal(_)) => fail .WrongBackend,
+                    .U64(n) => .U64(n),
+                    .U32(n) => .U32(n),
+                    .F32(n) => .F32(n),
+                })
+            }
+            let launch = cuda.Launch {
+                grid_x: shape.grid_x, grid_y: shape.grid_y, grid_z: shape.grid_z,
+                block_x: shape.block_x, block_y: shape.block_y, block_z: shape.block_z
+            }
+            cuda.dispatch(c, k, launch, native) catch { e => fail .Cuda(e) }
+        },
+        (.Metal(m), .Metal(k)) => {
+            let native: Vec<metal.Arg> = Vec.with_capacity(args.len())
+            for arg in args {
+                native.push(match arg {
+                    .Device(.Metal(b)) => .Device(b),
+                    .Device(.Cuda(_)) => fail .WrongBackend,
+                    .U64(n) => .U64(n),
+                    .U32(n) => .U32(n),
+                    .F32(n) => .F32(n),
+                })
+            }
+            let launch = metal.Launch {
+                grid_x: shape.grid_x, grid_y: shape.grid_y, grid_z: shape.grid_z,
+                block_x: shape.block_x, block_y: shape.block_y, block_z: shape.block_z
+            }
+            metal.dispatch(m, k, launch, native) catch { e => fail .Metal(e) }
+        },
+        _ => fail .WrongBackend,
+    }
+}

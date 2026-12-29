@@ -1,0 +1,60 @@
+namespace projection_cases
+
+// Small integers keep every reference dot product exactly representable in f32.
+@derive(Copy)
+pub struct Shape { pub rows: u64, pub inputs: u64, pub outputs: u64 }
+
+pub fn shapes() -> Vec<Shape> {
+    [
+        Shape { rows: 1, inputs: 4, outputs: 64 },
+        Shape { rows: 32, inputs: 8, outputs: 64 },
+        Shape { rows: 33, inputs: 12, outputs: 128 },
+    ]
+}
+
+pub struct Data {
+    pub input: Vec<f32>
+    pub weights: Vec<f32>
+    pub biases: Vec<f32>
+}
+
+priv fn values(count: u64, modulus: u64) -> Vec<f32> {
+    let result: Vec<f32> = Vec.with_capacity(count)
+    for i: u64 in 0..count {
+        result.push((i % modulus).to_f32() - 5.0)
+    }
+    result
+}
+
+pub fn data(shape: Shape) -> Data {
+    Data {
+        input: values(shape.rows * shape.inputs, 11),
+        weights: values(shape.outputs * shape.inputs, 13),
+        biases: values(shape.outputs, 17)
+    }
+}
+
+@derive(Copy)
+pub struct Mismatch { pub row: u64, pub col: u64 }
+
+pub fn check(shape: Shape, data: Data, biased: bool, actual: [f32]) fails { Mismatch } {
+    for row: u64 in 0..shape.rows {
+        for col: u64 in 0..shape.outputs {
+            let expected: f32 = if biased { data.biases[col] } else { 0.0 }
+            for k: u64 in 0..shape.inputs {
+                expected += data.input[row * shape.inputs + k] * data.weights[col * shape.inputs + k]
+            }
+            if actual[row * shape.outputs + col] != expected {
+                fail Mismatch { row, col }
+            }
+        }
+    }
+}
+
+test "reference checks both the bias and the last output" {
+    let shape = Shape { rows: 1, inputs: 4, outputs: 2 }
+    let data = data(shape)
+    check(shape, data, false, [54.0, -2.0])?
+    check(shape, data, true, [49.0, -6.0])?
+    assert (try check(shape, data, true, [49.0, -2.0])) is .Err(_)
+}

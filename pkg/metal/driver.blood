@@ -1,0 +1,60 @@
+namespace metal
+
+// Apple silicon uses 64-bit object handles and size_t. The bridge owns
+// every object until close, except buffers explicitly released by free.
+pub extern service Driver {
+    priv fn open() -> u64 = "bg_metal_open";
+    priv fn close(ctx: u64) = "bg_metal_close";
+    priv fn sync(ctx: u64) -> i32 = "bg_metal_sync";
+    priv fn message(ctx: u64, mut dst: [u8]) -> u64 = "bg_metal_message";
+    priv fn allocate(ctx: u64, bytes: u64, mut contents: u64) -> u64 = "bg_metal_allocate";
+    priv fn release(ctx: u64, buffer: u64) = "bg_metal_release";
+    priv fn load(ctx: u64, source: [u8]) -> u64 = "bg_metal_load";
+    priv fn kernel(ctx: u64, module: u64, name: std.ffi.CStr) -> u64 = "bg_metal_kernel";
+    priv fn dispatch(ctx: u64, entry: u64, shape: Launch, args: [Binding]) -> i32 = "bg_metal_dispatch";
+    priv fn upload(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
+    priv fn download(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn upload_f32(dst: u64, @ptr src: [f32], bytes: u64) -> u64 = "memcpy";
+    priv fn download_f32(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn copy(dst: u64, src: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn clear(dst: u64, value: i32, bytes: u64) -> u64 = "memset";
+}
+
+@derive(Show)
+pub enum Error {
+    NoDevice, Allocation, WrongContext, InvalidBuffer, Bounds,
+    BadLaunch, BadArgument, Compile(str), Pipeline(str), Command(str)
+}
+
+pub linear struct Context {
+    priv handle: u64
+    priv owner: u64
+    priv buffers: Map<u64, Allocation>
+}
+
+/// Open the system default Metal device and its serial command queue.
+pub fn open() -> Context needs { Driver } fails { Error } {
+    let handle = Driver.open()
+    if handle == 0 { fail .NoDevice }
+    Context { handle, owner: std.sync.next_unique_id(), buffers: Map.new() }
+}
+
+priv fn message(ctx: Context) -> str needs { Driver } {
+    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    let dst = bytes.view_of_mut()
+    let count = Driver.message(ctx.handle, mut dst)
+    std.text.from_utf8_lossy(bytes[0..count])
+}
+
+/// Submit the current batch, wait for the GPU and report execution errors.
+pub fn sync(ctx: Context) needs { Driver } fails { Error } {
+    if Driver.sync(ctx.handle) != 0 { fail .Command(message(ctx)) }
+}
+
+/// Finish pending work and release the context. Call sync first for diagnostics.
+pub fn close(move ctx: Context) -> i32 needs { Driver } {
+    let Context { handle, owner: _, buffers: _ } = ctx
+    let status = Driver.sync(handle)
+    Driver.close(handle)
+    status
+}

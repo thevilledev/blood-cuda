@@ -1,0 +1,8 @@
+Package {
+    name: "compute_parity"
+    src: "."
+    entry: "compute_parity.main"
+    ffi: Ffi {}
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "compute", caps: [], allow_ffi: true }]
+}

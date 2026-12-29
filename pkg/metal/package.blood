@@ -1,0 +1,14 @@
+Package {
+    name: "metal"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["bg_metal_*", "memcpy", "memset"]
+        linux: Link { c_sources: ["unavailable.c"] }
+        macos: Link {
+            c_sources: ["driver.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    }
+}

@@ -1,7 +1,7 @@
 namespace qwen
 
-priv fn generate(ctx: cuda.Context, m: Model, prompt: [u64], run: u64)
-    needs { cuda.Driver, std.sys.Stdio, std.sys.Fs } fails { cuda.Error, std.sys.IoError } {
+priv fn generate(ctx: compute.Context, m: Model, prompt: [u64], run: u64)
+    needs { compute.Drivers, std.sys.Stdio, std.sys.Fs } fails { compute.Error, std.sys.IoError } {
     if prompt.is_empty() || prompt.len() > CAPACITY - 31 { fail .Bounds }
     let validate = run == 0
     let all_logits: Vec<u8> = []
@@ -15,15 +15,15 @@ priv fn generate(ctx: cuda.Context, m: Model, prompt: [u64], run: u64)
     for step: u64 in 0..32 {
         normalize(ctx, m.ops, m.hidden, m.norm, m.normalized)?
         project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
-        cuda.dispatch(ctx, m.ops.argmax, grid(1, 32), [.Device(m.logits), .Device(m.token), .U32(VOCAB.to_u32())])?
+        compute.dispatch(ctx, m.ops.argmax, grid(1, 32), [.Device(m.logits), .Device(m.token), .U32(VOCAB.to_u32())])?
         let dst = token_bytes.view_of_mut()
-        cuda.download(ctx, m.token, 0, mut dst)?
+        compute.download(ctx, m.token, 0, mut dst)?
         if step == 0 { first = std.perf.now_ns() }
         tokens.append_copy(token_bytes)
         if validate {
             let data: Vec<u8> = Vec.filled(VOCAB * 4, 0)
             let view_data = data.view_of_mut()
-            cuda.download(ctx, m.logits, 0, mut view_data)?
+            compute.download(ctx, m.logits, 0, mut view_data)?
             all_logits.append_move(move data)
         }
         if step < 31 {
@@ -42,34 +42,55 @@ priv fn generate(ctx: cuda.Context, m: Model, prompt: [u64], run: u64)
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { cuda.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() needs { std.sys.Fs, std.sys.Stdio }
+    fails { compute.Error, cuda.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let prompt: Vec<u64> = []
     for line in std.sys.Fs.read_text("prompt.txt")?.split("\n") {
         if !line.is_empty() { prompt.push(std.num.parse_u64(line)?) }
     }
     provide { std.Unsafe } {
-        provide { cuda.Driver } {
-            let ctx = cuda.open(0)?
-            defer { let _ = cuda.close(move ctx) }
+        provide { compute.Drivers } {
+            let backend: compute.Backend = if std.os.target() is .MacOs { .Metal } else { .Cuda(0) }
+            let ctx = compute.open(backend)?
+            defer { let _ = compute.close(move ctx) }
             let m = load(mut ctx, std.sys.Fs.read("weights.bin")?)?
             generate(ctx, m, prompt, 0)?
             for run: u64 in 1..4 { generate(ctx, m, prompt, run)? }
-            time_gemv(ctx, m)?
+            if backend is .Metal {
+                time_metal_gemv(ctx, m)?
+            } else {
+                time_gemv(ctx, compute.cuda_context(ctx)?, m)?
+            }
         }
     }
 }
 
 // Time a single-token vocabulary projection with hot inputs and resident weights.
-priv fn time_gemv(ctx: cuda.Context, m: Model) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error } {
-    let start = cuda.event(ctx)?
-    let end = cuda.event(ctx)?
+priv fn time_gemv(ctx: compute.Context, device: cuda.Context, m: Model)
+    needs { compute.Drivers, std.sys.Stdio } fails { compute.Error, cuda.Error } {
+    let start = cuda.event(device)?
+    let end = cuda.event(device)?
     for _ in 0..3 {
-        cuda.record(ctx, start)?
+        cuda.record(device, start)?
         for _ in 0..100 {
             project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
         }
-        cuda.record(ctx, end)?
-        let ms = cuda.elapsed_ms(ctx, start, end)?
+        cuda.record(device, end)?
+        let ms = cuda.elapsed_ms(device, start, end)?
         std.sys.Stdio.eprintln("Vocabulary GEMV: ${ms / 100.0} ms")
+    }
+}
+
+// Include command encoding, submission and completion in the host timing.
+priv fn time_metal_gemv(ctx: compute.Context, m: Model)
+    needs { compute.Drivers, std.sys.Stdio } fails { compute.Error } {
+    for _ in 0..3 {
+        let start = std.perf.now_ns()
+        for _ in 0..100 {
+            project(ctx, m.ops, m.normalized, m.embeddings, m.logits)?
+        }
+        compute.sync(ctx)?
+        let ms = (std.perf.now_ns() - start).to_f64() / 100000000.0
+        std.sys.Stdio.eprintln("Vocabulary GEMV (host): $ms ms")
     }
 }

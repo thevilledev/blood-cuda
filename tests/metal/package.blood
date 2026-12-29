@@ -1,0 +1,11 @@
+Package {
+    name: "metal_tests"
+    src: "."
+    entry: "metal_tests.main"
+    ffi: Ffi {}
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "projection_cases", caps: [] },
+        Dep { name: "metal", caps: [], allow_ffi: true }
+    ]
+}

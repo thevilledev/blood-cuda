@@ -1,0 +1,91 @@
+namespace metal
+
+@derive(Copy)
+priv struct Allocation { priv handle: u64, priv contents: u64 }
+
+@derive(Copy)
+pub struct Buffer {
+    priv key: u64
+    priv capacity: u64
+    priv start: u64 = 0
+    priv borrowed: bool = false
+}
+
+pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Driver } fails { Error } {
+    if bytes == 0 { fail .Bounds }
+    let contents: u64 = 0
+    let handle = Driver.allocate(ctx.handle, bytes, mut contents)
+    if handle == 0 { fail .Allocation }
+    let key = std.sync.next_unique_id()
+    ctx.buffers.insert(key, Allocation { handle, contents })
+    Buffer { key, capacity: bytes }
+}
+
+priv fn allocation(ctx: Context, buffer: Buffer) -> Allocation fails { Error } {
+    let .Some(item) = ctx.buffers.get_view(buffer.key) else { fail .InvalidBuffer }
+    item.to_owned()
+}
+
+pub fn free(mut ctx: Context, buffer: Buffer) needs { Driver } fails { Error } {
+    if buffer.borrowed { fail .InvalidBuffer }
+    let item = allocation(ctx, buffer)?
+    sync(ctx)?
+    Driver.release(ctx.handle, item.handle)
+    let _ = ctx.buffers.remove(buffer.key)
+}
+
+priv fn bounds(capacity: u64, offset: u64, count: u64, width: u64) fails { Error } {
+    if offset > capacity || count > (capacity - offset) / width { fail .Bounds }
+}
+
+pub fn size(buffer: Buffer) -> u64 { buffer.capacity }
+
+/// A byte view borrows the allocation and becomes invalid when the root is freed.
+pub fn slice(buffer: Buffer, offset: u64, bytes: u64) -> Buffer fails { Error } {
+    bounds(buffer.capacity, offset, bytes, 1)?
+    Buffer { key: buffer.key, capacity: bytes, start: buffer.start + offset, borrowed: true }
+}
+
+// Host accesses must wait for all GPU reads and writes to shared storage.
+priv fn host(ctx: Context, buffer: Buffer, offset: u64, count: u64, width: u64) -> u64
+    needs { Driver } fails { Error } {
+    let item = allocation(ctx, buffer)?
+    bounds(buffer.capacity, offset, count, width)?
+    sync(ctx)?
+    item.contents + buffer.start + offset
+}
+
+pub fn upload(ctx: Context, buffer: Buffer, offset: u64, src: [u8]) needs { Driver } fails { Error } {
+    let ptr = host(ctx, buffer, offset, src.len(), 1)?
+    if !src.is_empty() { let _ = Driver.upload(ptr, src, src.len()) }
+}
+
+pub fn download(ctx: Context, buffer: Buffer, offset: u64, mut dst: [u8]) needs { Driver } fails { Error } {
+    let ptr = host(ctx, buffer, offset, dst.len(), 1)?
+    if !dst.is_empty() { let _ = Driver.download(mut dst, ptr, dst.len()) }
+}
+
+pub fn upload_f32(ctx: Context, buffer: Buffer, offset: u64, src: [f32]) needs { Driver } fails { Error } {
+    let ptr = host(ctx, buffer, offset, src.len(), 4)?
+    if !src.is_empty() { let _ = Driver.upload_f32(ptr, src, src.len() * 4) }
+}
+
+pub fn download_f32(ctx: Context, buffer: Buffer, offset: u64, mut dst: [f32]) needs { Driver } fails { Error } {
+    let ptr = host(ctx, buffer, offset, dst.len(), 4)?
+    if !dst.is_empty() { let _ = Driver.download_f32(mut dst, ptr, dst.len() * 4) }
+}
+
+pub fn zero(ctx: Context, dst: Buffer) needs { Driver } fails { Error } {
+    let ptr = host(ctx, dst, 0, dst.capacity, 1)?
+    if dst.capacity > 0 { let _ = Driver.clear(ptr, 0, dst.capacity) }
+}
+
+pub fn copy(ctx: Context, dst: Buffer, src: Buffer) needs { Driver } fails { Error } {
+    let from = host(ctx, src, 0, src.capacity, 1)?
+    let to = host(ctx, dst, 0, src.capacity, 1)?
+    if src.capacity == 0 { return }
+    if dst.key == src.key && dst.start < src.start + src.capacity && src.start < dst.start + src.capacity {
+        fail .Bounds
+    }
+    let _ = Driver.copy(to, from, src.capacity)
+}

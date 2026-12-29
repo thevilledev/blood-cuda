@@ -3,33 +3,25 @@ namespace projection
 @derive(Copy)
 priv enum Failure { Mismatch, Lifetime, Transfer }
 
-priv fn values(count: u64, modulus: u64) -> Vec<f32> {
-    let result: Vec<f32> = Vec.with_capacity(count)
-    for i: u64 in 0..count {
-        result.push((i % modulus).to_f32() - 5.0)
-    }
-    result
-}
-
-// Small integers keep every dot product exactly representable in f32.
-priv fn check_projection(mut ctx: cuda.Context, rows: u64, inputs: u64, outputs: u64)
+priv fn check_projection(mut ctx: cuda.Context, dims: projection_cases.Shape)
     needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error, Failure } {
+    let rows = dims.rows
+    let inputs = dims.inputs
+    let outputs = dims.outputs
     let plan = incantation.ptx.Projection.new(rows, inputs, outputs)?
     let code = incantation.ptx.projection_ptx()
     let module = cuda.load(ctx, code.view_of())?
     let entry = cuda.kernel(ctx, module, c"project")?
     let shape = cuda.Launch { grid_x: plan.grid_x, grid_y: plan.grid_y, block_x: plan.threads }
 
-    let input = values(plan.input_len, 11)
-    let weights = values(plan.weight_len, 13)
-    let biases = values(plan.bias_len, 17)
+    let data = projection_cases.data(dims)
     let x = cuda.allocate(mut ctx, plan.input_len * 4)?
     let w = cuda.allocate(mut ctx, plan.weight_len * 4)?
     let b = cuda.allocate(mut ctx, plan.bias_len * 4)?
     let y = cuda.allocate(mut ctx, plan.output_len * 4)?
-    cuda.upload_f32(ctx, x, 0, input)?
-    cuda.upload_f32(ctx, w, 0, plan.pack(weights)?)?
-    cuda.upload_f32(ctx, b, 0, biases)?
+    cuda.upload_f32(ctx, x, 0, data.input)?
+    cuda.upload_f32(ctx, w, 0, plan.pack(data.weights)?)?
+    cuda.upload_f32(ctx, b, 0, data.biases)?
 
     for biased in [false, true] {
         let bias = if biased { cuda.address(ctx, b)? } else { 0u64 }
@@ -40,17 +32,11 @@ priv fn check_projection(mut ctx: cuda.Context, rows: u64, inputs: u64, outputs:
         let actual: Vec<f32> = Vec.filled(plan.output_len, 0.0)
         let dst = actual.view_of_mut()
         cuda.download_f32(ctx, y, 0, mut dst)?
-        for row: u64 in 0..rows {
-            for col: u64 in 0..outputs {
-                let expected: f32 = if biased { biases[col] } else { 0.0 }
-                for k: u64 in 0..inputs {
-                    expected += input[row * inputs + k] * weights[col * inputs + k]
-                }
-                if actual[row * outputs + col] != expected {
-                    std.sys.Stdio.eprintln("Mismatch at row $row, column $col")
-                    fail .Mismatch
-                }
-            }
+        projection_cases.check(dims, data, biased, actual) catch {
+            projection_cases.Mismatch { row, col } => {
+                std.sys.Stdio.eprintln("Mismatch at row $row, column $col")
+                fail .Mismatch
+            },
         }
     }
     for buffer in [x, w, b, y] { cuda.free(mut ctx, buffer)? }
@@ -155,9 +141,7 @@ pub fn main() needs { std.sys.Stdio } fails { cuda.Error, incantation.ptx.Error,
             check_buffers(mut ctx)?
             check_streams(mut ctx)?
             benchmark(ctx)?
-            check_projection(mut ctx, 1, 4, 64)?
-            check_projection(mut ctx, 32, 8, 64)?
-            check_projection(mut ctx, 33, 12, 128)?
+            for dims in projection_cases.shapes() { check_projection(mut ctx, dims)? }
         }
     }
 }

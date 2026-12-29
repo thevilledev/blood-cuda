@@ -1,0 +1,58 @@
+namespace metal_parity
+
+priv fn run() -> bool needs { metal.Driver } fails { metal.Error } {
+    let ctx = metal.open()?
+    defer { let _ = metal.close(move ctx) }
+    let module = metal.load(ctx, """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void scale(device float *values [[buffer(0)]],
+                          constant float &factor [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+            values[i] *= factor;
+        }
+        """)?
+    let scale = metal.kernel(ctx, module, c"scale")?
+    let values: Vec<f32> = [1.0, -2.0, 3.5, 0.0]
+    let buffer = metal.allocate(mut ctx, values.len() * 4)?
+    metal.upload_f32(ctx, buffer, 0, values)?
+    let shape = metal.Launch { grid_x: 1, block_x: 4 }
+    metal.dispatch(ctx, scale, shape, [.Device(buffer), .F32(2.0)])?
+    metal.dispatch(ctx, scale, shape, [.Device(buffer), .F32(-1.0)])?
+    metal.sync(ctx)?
+    let result: Vec<f32> = Vec.filled(values.len(), 0.0)
+    let dst = result.view_of_mut()
+    metal.download_f32(ctx, buffer, 0, mut dst)?
+    metal.free(mut ctx, buffer)?
+    for i: u64 in 0..values.len() {
+        if result[i] != -2.0 * values[i] { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide { metal.Driver } {
+            let matches = run() catch {
+                metal.Error.NoDevice => {
+                    std.sys.Stdio.eprintln("SKIP: no Metal device")
+                    return 77
+                },
+                metal.Error.Compile(msg) | metal.Error.Pipeline(msg) | metal.Error.Command(msg) => {
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("Metal allocation, launch or argument error")
+                    return 1
+                },
+            }
+            if !matches {
+                std.sys.Stdio.eprintln("Metal result differs from CPU")
+                return 1
+            }
+            std.sys.Stdio.eprintln("Metal results match CPU")
+            0
+        }
+    }
+}
