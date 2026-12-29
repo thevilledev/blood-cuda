@@ -13,11 +13,13 @@ Scales, activations, rotary tables and cache entries use f32. Each layer writes
 keys and values directly into its current cache row. The GPU chooses the
 next token with argmax.
 
-On Metal, one kernel projects query, key and value rows. A second computes
-the gate and up projections and applies SwiGLU before writing the result.
-Token selection reduces 151,936 scores to 512 candidate IDs in a reusable
-2 KiB buffer, then picks the highest score, resolving ties by lowest token
-ID. This reduces dispatches per decode step from 480 to 369. CUDA keeps
+Metal reads four elements per lane and accumulates in f32. It combines
+the query, key and value projections, then normalizes and rotates all
+24 query and key heads in one dispatch. The gate and up projections
+feed SwiGLU directly. The attention output and down projections each
+add their residual before storing the result. Token selection reduces
+151,936 scores to 512 candidate IDs in a reusable 2 KiB buffer, then
+picks the highest score, resolving ties by lowest token ID. CUDA keeps
 the original PTX kernels.
 
 ## Reproduce
@@ -63,24 +65,24 @@ fixture by repeating the final two commands.
 
 ## Apple M1 Pro results
 
-Median decode throughput rose **25.2%** and time to first token fell
-**13.6%**. The baseline and optimized decoder produced byte-identical
-logits and token sequences on this fixture. All 32 tokens matched CPU
-Transformers in every run. Across 4,861,952 logits, the maximum absolute
-error was 0.00005055 and the mean was 0.00000355.
+Vector loads and fused rotation and residual operations improved median
+single-stream decoding by **16.2%** and decreased time to first token
+by **16.6%**. Each decode step now takes 229 dispatches, down from 369.
 
 | Build | First token (ms) | Decode (tokens/s) | Vocabulary GEMV (ms) |
 | --- | ---: | ---: | ---: |
-| Baseline (`e797129`) | 51.53 | 75.16 | 1.673 |
-| Dispatch changes only (`107a5c0`) | 50.76 | 75.95 | 1.667 |
-| Dispatch and Metal kernels | 44.54 | 94.13 | 1.669 |
+| Baseline (`19a8c8a`) | 44.67 | 93.97 | 1.675 |
+| Vectorized and fused | 37.27 | 109.23 | 1.619 |
 
-Values are medians of nine warm runs per build on the same Mac, with
-Metal API validation disabled. The build order rotated over three rounds,
-with each binary run once per round. Each invocation saves the logits,
-then times three runs with resident weights. The host clock includes
-command encoding, submission and completion. Each vocabulary GEMV trial
-averages 100 dispatches.
+These are medians of six warm runs per build on the same Mac. Run the
+baseline, the optimized binary twice, then the baseline again with Metal
+API validation disabled. Each invocation saves the logits, then times
+three runs with resident weights. The host clock includes command encoding,
+submission and completion. Each vocabulary GEMV trial averages 100 dispatches.
+
+Vectorization changes the reduction order. All 32 tokens matched CPU
+Transformers in every run. Across 4,861,952 logits, the maximum absolute
+error was 0.00005532 and the mean was 0.00000318.
 
 ## Tesla T4 results from the original CUDA runner
 

@@ -11,37 +11,47 @@ priv const PARTIALS: u32 = 512
 
 @derive(Copy)
 priv enum BackendOps {
-    Metal { qkv: compute.Kernel, gated: compute.Kernel, partial: compute.Kernel, candidates: compute.Buffer },
-    Cuda { swiglu: compute.Kernel, gate: compute.Buffer, up: compute.Buffer }
+    Metal {
+        qkv: compute.Kernel, normalize_rope: compute.Kernel, project_add: compute.Kernel,
+        gated: compute.Kernel, partial: compute.Kernel, candidates: compute.Buffer
+    },
+    Cuda {
+        rope: compute.Kernel, residual: compute.Kernel, swiglu: compute.Kernel,
+        projected: compute.Buffer, gate: compute.Buffer, up: compute.Buffer
+    }
 }
 
 priv struct Kernels {
     priv embedding: compute.Kernel
     priv gemv: compute.Kernel
     priv rms: compute.Kernel
-    priv rope: compute.Kernel
     priv attention: compute.Kernel
-    priv residual: compute.Kernel
     priv backend: BackendOps
     priv argmax: compute.Kernel
 }
 
 priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } fails { compute.Error } {
-    let module = if std.os.target() is .MacOs {
+    let is_metal = std.os.target() is .MacOs
+    let module = if is_metal {
         compute.load_msl(ctx, decode_msl())?
     } else {
         let code = incantation.ptx.decode_ptx()
         compute.load_ptx(ctx, code.view_of())?
     }
-    let backend: BackendOps = if std.os.target() is .MacOs {
+    let backend: BackendOps = if is_metal {
         .Metal {
             qkv: compute.kernel(ctx, module, c"qkv")?,
+            normalize_rope: compute.kernel(ctx, module, c"normalize_rope")?,
+            project_add: compute.kernel(ctx, module, c"project_add")?,
             gated: compute.kernel(ctx, module, c"gated")?,
             partial: compute.kernel(ctx, module, c"partial_argmax")?,
             candidates: compute.allocate(mut ctx, PARTIALS.to_u64() * 4)?
         }
     } else {
         .Cuda {
+            rope: compute.kernel(ctx, module, c"rope")?,
+            residual: compute.kernel(ctx, module, c"residual")?,
+            projected: compute.allocate(mut ctx, STRIDE)?,
             swiglu: compute.kernel(ctx, module, c"swiglu")?,
             gate: compute.allocate(mut ctx, 3 * STRIDE)?,
             up: compute.allocate(mut ctx, 3 * STRIDE)?
@@ -52,9 +62,7 @@ priv fn kernels(mut ctx: compute.Context) -> Kernels needs { compute.Drivers } f
         embedding: compute.kernel(ctx, module, c"embedding")?,
         gemv: compute.kernel(ctx, module, c"gemv")?,
         rms: compute.kernel(ctx, module, c"rmsnorm")?,
-        rope: compute.kernel(ctx, module, c"rope")?,
         attention: compute.kernel(ctx, module, c"cached_attention")?,
-        residual: compute.kernel(ctx, module, c"residual")?,
         argmax: compute.kernel(ctx, module, c"argmax")?
     }
 }
@@ -87,7 +95,6 @@ priv struct Model {
     priv normalized: compute.Buffer
     priv query: compute.Buffer
     priv attention: compute.Buffer
-    priv projected: compute.Buffer
     priv logits: compute.Buffer
     priv token: compute.Buffer
 }
@@ -133,7 +140,6 @@ priv fn load(mut ctx: compute.Context, host: [u8]) -> Model needs { compute.Driv
         normalized: compute.allocate(mut ctx, STRIDE)?,
         query: compute.allocate(mut ctx, 2 * STRIDE)?,
         attention: compute.allocate(mut ctx, 2 * STRIDE)?,
-        projected: compute.allocate(mut ctx, STRIDE)?,
         logits: compute.allocate(mut ctx, VOCAB * 4)?,
         token: compute.allocate(mut ctx, 4)?
     }
@@ -158,9 +164,19 @@ priv fn normalize(ctx: compute.Context, ops: Kernels, x: compute.Buffer, scale: 
     compute.dispatch(ctx, ops.rms, grid(rows, 32), [.Device(x), .Device(scale), .Device(y), .U32(width), .F32(0.000001)])?
 }
 
-priv fn residual(ctx: compute.Context, m: Model, x: compute.Buffer, y: compute.Buffer)
-    needs { compute.Drivers } fails { compute.Error } {
-    compute.dispatch(ctx, m.ops.residual, grid(4, 256), [.Device(x), .Device(m.projected), .Device(y)])?
+priv fn project_add(ctx: compute.Context, ops: Kernels, x: compute.Buffer, weights: compute.Buffer,
+    skip: compute.Buffer, out: compute.Buffer) needs { compute.Drivers } fails { compute.Error } {
+    match ops.backend {
+        .Metal { project_add, .. } => {
+            let width = (compute.size(x) / 4).to_u32()
+            compute.dispatch(ctx, project_add, grid(256, 128), [
+                .Device(x), .Device(weights), .Device(skip), .Device(out), .U32(width)])?
+        },
+        .Cuda { projected, residual, .. } => {
+            project(ctx, ops, x, weights, projected)?
+            compute.dispatch(ctx, residual, grid(4, 256), [.Device(skip), .Device(projected), .Device(out)])?
+        },
+    }
 }
 
 priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { compute.Drivers } fails { compute.Error } {
@@ -175,26 +191,28 @@ priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { co
         let value = compute.slice(layer.values, pos * STRIDE, STRIDE)?
         normalize(ctx, m.ops, m.hidden, layer.input_norm, m.normalized)?
         match m.ops.backend {
-            .Metal { qkv, .. } => compute.dispatch(ctx, qkv, grid(WIDTH.to_u32(), 128), [
-                .Device(m.normalized), .Device(layer.query), .Device(layer.key), .Device(layer.value),
-                .Device(m.query), .Device(key), .Device(value)])?,
-            .Cuda { .. } => {
+            .Metal { qkv, normalize_rope, .. } => {
+                compute.dispatch(ctx, qkv, grid(WIDTH.to_u32(), 128), [
+                    .Device(m.normalized), .Device(layer.query), .Device(layer.key), .Device(layer.value),
+                    .Device(m.query), .Device(key), .Device(value)])?
+                compute.dispatch(ctx, normalize_rope, grid(24, 32), [
+                    .Device(m.query), .Device(key), .Device(layer.q_norm), .Device(layer.k_norm), .Device(angles)])?
+            },
+            .Cuda { rope, projected, .. } => {
                 project(ctx, m.ops, m.normalized, layer.query, m.query)?
                 project(ctx, m.ops, m.normalized, layer.key, key)?
                 project(ctx, m.ops, m.normalized, layer.value, value)?
+                normalize(ctx, m.ops, m.query, layer.q_norm, m.attention)?
+                normalize(ctx, m.ops, key, layer.k_norm, projected)?
+                compute.dispatch(ctx, rope, grid(16, 64), [.Device(m.attention), .Device(angles), .Device(m.query)])?
+                compute.dispatch(ctx, rope, grid(8, 64), [.Device(projected), .Device(angles), .Device(key)])?
             },
         }
-        // Reuse scratch space so no shader receives aliasing input/output arguments.
-        normalize(ctx, m.ops, m.query, layer.q_norm, m.attention)?
-        normalize(ctx, m.ops, key, layer.k_norm, m.projected)?
-        compute.dispatch(ctx, m.ops.rope, grid(16, 64), [.Device(m.attention), .Device(angles), .Device(m.query)])?
-        compute.dispatch(ctx, m.ops.rope, grid(8, 64), [.Device(m.projected), .Device(angles), .Device(key)])?
         compute.dispatch(ctx, m.ops.attention, grid(16, 32), [
             .Device(m.query), .Device(layer.keys), .Device(layer.values), .Device(m.attention),
             .U32((pos + 1).to_u32()), .U32(2), .U32(STRIDE.to_u32())
         ])?
-        project(ctx, m.ops, m.attention, layer.output, m.projected)?
-        residual(ctx, m, m.hidden, m.post)?
+        project_add(ctx, m.ops, m.attention, layer.output, m.hidden, m.post)?
         normalize(ctx, m.ops, m.post, layer.post_norm, m.normalized)?
         match m.ops.backend {
             .Metal { gated, .. } => compute.dispatch(ctx, gated, grid((3 * WIDTH / 4).to_u32(), 128), [
@@ -205,8 +223,7 @@ priv fn forward(ctx: compute.Context, m: Model, token: u64, pos: u64) needs { co
                 compute.dispatch(ctx, swiglu, grid(12, 256), [.Device(gate), .Device(up), .Device(m.activated)])?
             },
         }
-        project(ctx, m.ops, m.activated, layer.down, m.projected)?
-        residual(ctx, m, m.post, m.hidden)?
+        project_add(ctx, m.ops, m.activated, layer.down, m.post, m.hidden)?
     }
 }
 
