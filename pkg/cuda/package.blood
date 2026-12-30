@@ -1,5 +1,6 @@
 Package {
     name: "cuda"
+    version: "0.2.0"
     src: "."
     caps: []
     ffi: Ffi {
