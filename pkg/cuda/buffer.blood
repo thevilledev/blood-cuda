@@ -20,7 +20,7 @@ pub fn allocate(mut ctx: Context, bytes: u64) -> Buffer needs { Driver } fails {
 /// A unique key prevents a freed buffer becoming valid again on address reuse.
 pub fn address(ctx: Context, buffer: Buffer) -> u64 fails { Error } {
     let .Some(ptr) = ctx.buffers.get_view(buffer.key) else { fail .InvalidBuffer }
-    ptr.to_owned() + buffer.start
+    ptr + buffer.start
 }
 
 pub fn free(mut ctx: Context, buffer: Buffer) needs { Driver } fails { Error } {

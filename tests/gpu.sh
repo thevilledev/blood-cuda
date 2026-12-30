@@ -8,7 +8,7 @@ cp -R pkg/cuda tests/projection "${1:?pass the blood-incantation checkout}/pkg/p
 cat > "$dir/workspace.blood" <<'BLOOD'
 Workspace {
     members: ["cuda", "cuda_tests", "projection", "ptx"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
 }
 BLOOD
 (cd "$dir" && blood check && blood lint && blood build projection.main -o check-projection)

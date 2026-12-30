@@ -46,5 +46,5 @@ belong to the application. For native operations, borrow the underlying
 context with `compute.cuda_context` or `compute.metal_context`. The
 [Qwen runner](../tests/qwen/main.blood) uses CUDA events for timing this way.
 
-The packages implement hardware access. Blood's own [gpu package](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/gpu)
+The packages implement hardware access. Blood's own [gpu package](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/gpu)
 provides host primitives and a simulator.

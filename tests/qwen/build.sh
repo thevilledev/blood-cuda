@@ -6,7 +6,7 @@ cp -R pkg/cuda pkg/compute pkg/metal tests/qwen "${1:?pass the blood-incantation
 cat > "$dir/workspace.blood" <<'BLOOD'
 Workspace {
     members: ["cuda", "metal", "compute", "qwen", "ptx"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
 }
 BLOOD
 mkdir -p target

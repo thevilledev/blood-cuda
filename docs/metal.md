@@ -1,6 +1,6 @@
 # Run a Metal compute kernel
 
-Use macOS 15+ on Apple silicon, Blood 0.0.25 and Xcode Command Line Tools.
+Use macOS 15+ on Apple silicon, Blood 0.0.28 and Xcode Command Line Tools.
 From the repository root, run `blood run metal_parity.main`. The
 [example](../examples/metal/main.blood) compiles MSL at runtime, doubles four
 floats and negates them. A successful run prints `Metal results match CPU`.

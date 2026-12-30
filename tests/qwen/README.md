@@ -24,7 +24,7 @@ the original PTX kernels.
 
 ## Reproduce
 
-Use Blood 0.0.25, Clang 16+, Python 3.12 and a sibling checkout of
+Use Blood 0.0.28, Clang 16+, Python 3.12 and a sibling checkout of
 blood-incantation containing `pkg/ptx` (tested at
 `fb610b7bba153ff7e1c8bd2df55b5bb995e92060`). Both builds type-check
 against this package. Allow several GB for the fixture and reference.

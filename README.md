@@ -16,7 +16,7 @@ Metal and Foundation frameworks on macOS when the Metal package is used.
 
 ## Get started
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 and Clang 16+. On macOS, install Xcode Command Line Tools. Set `BLOOD_CC` if
 you need to choose a newer Clang.
 

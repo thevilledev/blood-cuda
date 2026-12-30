@@ -49,7 +49,7 @@ pub fn pin(mut ctx: Context, queue: Stream, bytes: u64) -> Pinned needs { Driver
 
 priv fn staging(ctx: Context, host: Pinned) -> u64 fails { Error } {
     let .Some(ptr) = ctx.buffers.get_view(host.key) else { fail .InvalidBuffer }
-    ptr.to_owned()
+    ptr
 }
 
 pub fn unpin(mut ctx: Context, host: Pinned) needs { Driver } fails { Error } {
