@@ -1,5 +1,6 @@
 Package {
     name: "compute"
+    version: "0.2.0"
     src: "."
     ffi: Ffi {}
     caps: []
